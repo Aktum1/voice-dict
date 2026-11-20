@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Тест диктанта</title>
+<style>
+  body { background:#111; color:#fff; font-family:Segoe UI, sans-serif; display:flex; align-items:center; justify-content:center; height:95vh; margin:0; text-align:center; }
+  #status { font-size:64px; font-weight:bold; }
+  .go { color:#4caf50; }
+  .wait { color:#ffd54f; }
+  .stop { color:#f44336; }
+  #timer { font-size:120px; color:#fff; }
+</style>
+</head>
+<body>
+<div>
+  <div id="status" class="wait">ПРИГОТОВЬСЯ...</div>
+  <div id="timer"></div>
+</div>
+<script>
+  const t0 = Date.now();
+  const DURATION = 22000; // общее время
+  function tick() {
+    const el = (Date.now() - t0) / 1000;
+    const status = document.getElementById('status');
+    const timer = document.getElementById('timer');
+    if (el < 8) {
+      status.textContent = 'ПРИГОТОВЬСЯ...';
+      status.className = 'wait';
+      timer.textContent = Math.ceil(8 - el);
+    } else if (el < 18) {
+      status.textContent = 'ГОВОРИ СЕЙЧАС!';
+      status.className = 'go';
+      timer.textContent = Math.ceil(18 - el);
+    } else {
+      status.textContent = 'СТОП. Спасибо!';
+      status.className = 'stop';
+      timer.textContent = '';
+    }
+    if (el < DURATION / 1000) requestAnimationFrame(tick);
+  }
+  tick();
+</script>
+</body>
+</html>
