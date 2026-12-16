@@ -1093,9 +1093,8 @@ def transcribe_whisper(model, audio: np.ndarray, lang: str | None) -> str:
     return text
 
 def _gigaam_text(decoded) -> str:
-    """Текст из ответа GigaAM в любом формате.
+    """Текст из ответа GigaAM.
 
-    v3 (одна голова): _decode -> [(текст, слова)], transcribe -> строка.
     v4 (две головы, raw и e2e): _decode/transcribe -> {"e2e": [...],
     "raw": [...]}. Берём e2e — там пунктуация и нормализация.
     """
@@ -1304,7 +1303,7 @@ def main() -> int:
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="small", help="Whisper-модель: tiny/base/small/medium; "
-                    "для GigaAM можно v4_rnnt (по умолчанию), v4_ctc, v3_e2e_rnnt")
+                    "для GigaAM: v4_rnnt (по умолчанию), v4_ctc")
     ap.add_argument("--engine", default="gigaam", choices=["whisper", "gigaam"],
                     help="движок распознавания (по умолчанию gigaam)")
     ap.add_argument("--lang", default="ru", help="язык: ru, en, auto (по умолчанию ru)")
@@ -1424,18 +1423,7 @@ def main() -> int:
             import torch
             torch.set_num_threads(threads)
         import gigaam
-        try:
-            engine_model = gigaam.load_model(name)
-        except Exception as e:
-            # Веса v4 качаются с сервера Сбера при первом запуске. Если сети
-            # нет (или сервер недоступен), приложение не должно остаться без
-            # распознавания: v3 уже лежит в кэше и работает офлайн.
-            fallback = "v3_e2e_rnnt"
-            if name == fallback:
-                raise
-            print(f">> не удалось загрузить '{name}': {e}", flush=True)
-            print(f">> пробую запасную '{fallback}' (она уже в кэше)...", flush=True)
-            engine_model = gigaam.load_model(fallback)
+        engine_model = gigaam.load_model(name)
         do_transcribe = lambda audio, lang: transcribe_gigaam(engine_model, audio, lang)
     print(f">> движок готов (потоки: {threads or 'по умолчанию'})", flush=True)
 
