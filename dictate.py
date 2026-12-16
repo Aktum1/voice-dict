@@ -2,10 +2,10 @@
 Голосовой диктант: офлайн, горячая клавиша (правый Ctrl), вставка текста в любое окно.
 
 Движки:
-  --engine gigaam  (по умолчанию, GigaAM v3_e2e_rnnt, Сбер, пунктуация + нормализация)
+  --engine gigaam  (по умолчанию, GigaAM v4_rnnt, Сбер, пунктуация + нормализация)
   --engine whisper (запасной, faster-whisper small)
 
-Стриминг (по умолчанию):
+Стриминг (--live, по желанию):
   пока говоришь, речь режется на куски по паузам (пауза >= --live-gap сек).
   Каждый кусок сразу уходит в фоновое распознавание и вставляется в окно, не
   дожидаясь конца записи: текст появляется по ходу речи, распознавание идёт в
@@ -14,14 +14,21 @@
   внутри паузы. Если же речь идёт без пауз уже --live-max сек, начинаем
   ловить короткую паузу (0.3 с), а совсем без паузы режем лишь на дедлайне
   --live-max + 2 сек — такое случается только на сплошной речи без вздоха.
-  --no-live — старое поведение: распознаём всё целиком после стопа.
+  По умолчанию стриминга нет: текст вставляется целиком после остановки
+  записи.
+
+Пунктуация между кусками:
+  точка на границе куска откладывается и решается по НАЧАЛУ следующего
+  куска: если тот начинается с продолжения фразы («Наверное», «часов»,
+  цифра, «какой-то»), точка превращается в запятую — «Потратил, наверное,
+  часов пять», а не «Потратил. Наверное, часов пять».
 
 Пробел между сессиями:
   остановил запись и снова включил — новый текст вставляется через пробел.
   Если ты сам что-то понажимал после вставки — пробел не добавляем.
 
-Хоткей: правый Ctrl (нажал — старт, нажал — стоп). Автостоп через 15 с тишины
-(значение --silence-timeout), плюс жёсткий предел длины сессии.
+Хоткей: правый Ctrl (нажал — старт, нажал — стоп). Автостоп через 30 с тишины
+(значение --silence-timeout), плюс жёсткий предел длины сессии 300 с.
 Вставка: посимвольно через Windows SendInput (UNICODE), без Ctrl+V.
 
 Enter — второй стоп: во время записи нажатие Enter гасит запись со всеми
@@ -30,9 +37,9 @@ Enter — второй стоп: во время записи нажатие Ent
 перехватывает.
 
 Использование:
-  python dictate.py                      # демон с GigaAM
+  python dictate.py                      # демон с GigaAM, текст после остановки
   python dictate.py --engine whisper     # демон с Whisper
-  python dictate.py --no-live            # как раньше: текст после стопа
+  python dictate.py --live               # стриминг: текст по ходу речи
   python dictate.py --live-gap 0.4 --live-max 6
   python dictate.py --test               # запись 5 с, вывод, не демон
   python dictate.py --file sample.wav    # расшифровка готового файла
@@ -51,12 +58,15 @@ import ctypes
 import os
 import pathlib
 import queue
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
 import wave
 import winsound
+from collections import deque
 from ctypes import wintypes
 
 import numpy as np
@@ -67,11 +77,20 @@ from pynput import keyboard
 # ------------------------- настройки -------------------------
 SAMPLE_RATE = 16000
 CHANNELS = 1
-INPUT_DEVICE = 0
+INPUT_DEVICE = None         # None — системное устройство ввода по умолчанию
+INPUT_GAIN = 2.0            # усиление микрофона (тихие записи слышнее модели)
 HOTKEY = "ctrl_r"
-MAX_DURATION_SEC = 120
-SILENCE_TIMEOUT_SEC = 15    # автостоп: сколько тишины ждём, прежде чем закрыть
-SILENCE_THRESHOLD = 300
+SOUND_ENABLED = True
+MAX_DURATION_SEC = 300
+SILENCE_TIMEOUT_SEC = 30    # автостоп: сколько тишины ждём, прежде чем закрыть
+SILENCE_THRESHOLD = 120     # ниже — чувствительнее к тихому микрофону
+SPEECH_RMS_MIN = 12.0       # минимальный средний уровень блока, чтобы счесть его речью
+NOISE_RMS_FACTOR = 2.0      # во сколько раз речь должна быть громче фона
+# обрезка тишины по краям: отдельный, гораздо более низкий порог — иначе
+# последнее слово, сказанное тише остальных, отрезалось вместе с тишиной
+TRIM_THRESHOLD = 12
+TRIM_PAD_HEAD_SEC = 0.25
+TRIM_PAD_TAIL_SEC = 0.45
 MIN_DURATION_SEC = 0.15
 
 # стриминг: как режем речь на куски
@@ -99,6 +118,8 @@ SILENCE_KEEP_SEC = 1.0     # сколько тишины держим перед
 # короткая (думал, перебираешь слова) — точки не должно, длинная — есть.
 SENTENCE_GAP_SEC = 1.0     # пауза длиннее этого — считаем концом предложения
 MAX_PUNCT_WAIT = 0.6       # сколько ждать «возобновилась ли речь» перед решением
+PENDING_MAX_SEC = 90.0     # страховка: отложенный знак не живёт дольше этого
+TEXT_TAIL_SEC = 10.0       # после стопа: сколько ждать кусок, который уже в пути
 
 # слова, которыми предложение в русском языке не заканчивается: если перед
 # точкой стоит такое — фраза явно не закончена, точку убираем даже при
@@ -112,6 +133,36 @@ _UNFINISHED = {
     "между", "перед", "около", "через",
 }
 
+# слова, с которых НОВОЕ предложение после паузы почти не начинается. Если
+# следующий кусок начинается с такого — предыдущая точка превращается в
+# запятую: «Потратил. Наверное, часов пять» -> «Потратил, наверное, часов пять».
+# Сюда сознательно НЕ входят предлоги и вопросительные слова: «Всё готово.
+# В магазин сходи» или «... Что дальше?» — законченные предложения, точка
+# там правильная.
+_CONT_START = {
+    # вводные наречия
+    "наверное", "наверняка", "возможно", "пожалуй", "честно", "правда",
+    "кстати", "вообще-то", "собственно", "конечно", "типа", "скажем",
+    "словом", "разумеется", "действительно", "именно", "просто",
+    "естественно", "похоже", "по-моему", "по-твоему", "общем", "итоге",
+    # оценка количества
+    "примерно", "около", "где-то", "почти", "ровно", "всего", "порядка",
+    "минимум", "максимум", "суммарно", "ориентировочно", "чуть", "едва",
+    "столько", "хватит", "нужно", "надо", "можно",
+    # меры количества: «часов пять», «минут двадцать», «5 рублей»
+    "часов", "часа", "час", "часы", "минут", "минуты", "минуту",
+    "секунд", "секунды", "секунду", "дней", "дня", "года", "год", "лет",
+    "месяцев", "месяца", "рублей", "рубля", "долларов", "евро", "метров",
+    "метр", "километров", "килограммов", "граммов", "грамм", "штук",
+    "раз", "раза", "процентов", "процента", "человек", "человека",
+    "литров", "баллов", "страниц", "слов", "строк", "номеров", "пунктов",
+    "шагов", "заходов", "пакетов", "комплектов",
+    # частики и слова, которыми предложение не начинается
+    "бы", "уж", "же", "ведь", "то", "таки", "уже", "ещё", "еще", "вот",
+    "потом", "потому", "поэтому", "иначе", "зато", "хотя", "причём",
+    "причем", "кроме", "плюс", "минус",
+}
+
 # глобальное состояние
 _recording = threading.Event()
 _session = 0                        # номер сессии записи (гонка старт/старт)
@@ -119,7 +170,8 @@ _producer_lock = threading.Lock()   # новая запись ждёт, пока
 _QUEUE: "queue.Queue" = queue.Queue()        # куски аудио -> распознавание
 _PASTE_QUEUE: "queue.Queue" = queue.Queue()  # готовый текст -> вставка
 _META_QUEUE: "queue.Queue" = queue.Queue()   # метки кусков, парные тексту
-_PENDING_DOT = None       # отложенная точка: ждём, пока прояснится пауза
+_PENDING_DOT = None       # отложенный знак: ждём продолжения фразы или паузы
+_JOIN_NEXT = False        # следующий кусок — продолжение: вставим «, » вместо пробела
 _user_typed = False       # юзер сам печатал — точку в чужое место не лезем
 _STYLE_QUEUE: "queue.Queue" = queue.Queue()  # распознано -> переписать стилем
 _TTS_QUEUE: "queue.Queue" = queue.Queue()    # готовый текст -> озвучка голосом
@@ -136,6 +188,18 @@ _need_space = False
 _paste_done_at = 0.0
 _pasting = False
 _need_capital = True   # ставить ли заглавную в начале следующего куска
+
+# Эхо собственной вставки. SendInput(UNICODE) — это НАСТОЯЩИЕ события
+# клавиатуры: pynput их видит и шлёт в on_press. Обычно они приходят
+# мгновенно и их гасит пауз-защита (0.5 с после вставки), но под нагрузкой
+# GigaAM поток слушателя задерживается на секунду-полторы — и «позднее эхо»
+# уже неотличимо от рук пользователя: срабатывало «юзер нажал клавишу —
+# пробел не нужен», пробел сбрасывался и следующий кусок клеился к
+# предыдущему («кажется.Даже»). Решение: помечаем каждый вставленный символ
+# и в слушателе узнаём его — какой бы поздним ни пришло событие.
+_ECHO: "deque" = deque()   # пары (символ, время): вставили, но ещё не поймали
+_ECHO_TTL = 10.0           # непойманное эхо через столько секунд считаем чужим
+_ECHO_MAX = 2000           # страховка от роста, если события так и не пришли
 
 # ---------- Лог ----------
 # Консоль закрывается вместе с процессом — вместе с ней исчезают и traceback,
@@ -277,6 +341,7 @@ def paste_unicode(text: str) -> None:
     # на каждый символ — пара down/up, но вызов SendInput один на партию
     buf = (INPUT * (PASTE_BATCH * 2))()
     n = 0
+    failed = 0
     for ch in text:
         code = ord(ch)
         buf[n].type = INPUT_KEYBOARD
@@ -288,12 +353,20 @@ def paste_unicode(text: str) -> None:
         if n == PASTE_BATCH * 2:
             sent = ctypes.windll.user32.SendInput(n, buf, ctypes.sizeof(INPUT))
             if sent != n:
+                failed += n - sent
                 print(f"[dbg] SendInput: дошло {sent} из {n}", flush=True)
             n = 0
             if PASTE_PAUSE > 0:
                 time.sleep(PASTE_PAUSE)
     if n:
-        ctypes.windll.user32.SendInput(n, buf, ctypes.sizeof(INPUT))
+        sent = ctypes.windll.user32.SendInput(n, buf, ctypes.sizeof(INPUT))
+        if sent != n:
+            failed += n - sent
+            print(f"[dbg] SendInput: дошло {sent} из {n}", flush=True)
+    if failed:
+        print(f">> вставка не дошла в активное окно ({failed} симв.): "
+              "окно может быть запущено от администратора — запустите диктант "
+              "с теми же правами или используйте --paste ctrlv", flush=True)
 
 def _show(text: str) -> None:
     print(f">> вставлено: {text[:120]}{'…' if len(text) > 120 else ''}", flush=True)
@@ -327,10 +400,27 @@ def paste_text(text: str, join: bool = False) -> None:
     join=True — дописываем к тому, что уже вставлено (точку): без пробела
     впереди, иначе получилось бы «слово .».
     """
-    global _need_space, _pasting, _paste_done_at, _need_capital, _user_typed
+    global _need_space, _pasting, _paste_done_at, _need_capital, _user_typed, \
+        _JOIN_NEXT
 
     if not text:
         return
+
+    if _JOIN_NEXT and not join:
+        # предыдущая фраза ждала продолжения и оно пришло: склеиваем
+        # запятой без пробела — «Потратил» + «Наверное, часов пять» ->
+        # «Потратил, наверное, часов пять». Заглавную убираем сами: точка
+        # между кусками не стояла, значит и буква не новая.
+        _JOIN_NEXT = False
+        _need_space = False
+        text = ", " + text
+        if not _need_capital:
+            for i, ch in enumerate(text):
+                if ch.isalpha():
+                    if ch.isupper():
+                        text = text[:i] + ch.lower() + text[i + 1:]
+                    break
+        print("[dbg] склеено запятой — фраза продолжается", flush=True)
 
     if not join and _need_space and not text[0].isspace():
         text = " " + text
@@ -350,6 +440,7 @@ def paste_text(text: str, join: bool = False) -> None:
     _pasting = True
     try:
         if PASTE_MODE == "unicode":
+            _echo_mark(text)   # до отправки: события прилетят в поток слушателя
             paste_unicode(text)
             _show(text)
         else:
@@ -379,21 +470,205 @@ def paste_text(text: str, join: bool = False) -> None:
         _pasting = False
         _user_typed = False   # сбрасываем: дальше решаем за свою вставку
 
+# ---------- эхо вставки ----------
+def _echo_mark(text: str) -> None:
+    """Запоминает символы, которые сейчас уйдут через SendInput.
+
+    Вызывается ДО отправки: события клавиатуры приходят в поток слушателя
+    уже через миллисекунды, а запись в очередь должна успеть раньше.
+    """
+    now = time.monotonic()
+    for ch in text:
+        _ECHO.append((ch, now))
+    while len(_ECHO) > _ECHO_MAX:
+        _ECHO.popleft()
+
+def _echo_take(key) -> bool:
+    """Правда ли событие клавиатуры — эхо нашей собственной вставки.
+
+    Ищем символ в очереди эхо (порядок может сбиваться, поэтому не только
+    голову). Протухшие записи выбрасываем — они останутся, если SendInput
+    не дошёл (например, вложение в окно администратора), и без очистки
+    молча поглощали бы похожие нажатия пользователя.
+    """
+    ch = getattr(key, "char", None)
+    if ch is None:
+        return False
+    now = time.monotonic()
+    while _ECHO and now - _ECHO[0][1] > _ECHO_TTL:
+        _ECHO.popleft()
+    for i, (c, _) in enumerate(_ECHO):
+        if c == ch:
+            del _ECHO[i]
+            return True
+    return False
+
 # ---------- Beep ----------
-def beep(freq: int, ms: int) -> None:
+# Раньше здесь был winsound.Beep: системный прямоугольный сигнал, резкий и
+# громкий. Теперь сами синтезируем короткий мягкий тон — синус с плавным
+# появлением и затуханием, тихой громкостью. WAV собирается в памяти и
+# отдаётся PlaySound через SND_MEMORY: без временных файлов и без повторного
+# открытия, из-за которого под нагрузкой сигнал иногда тянулся.
+_TONE_CACHE: dict = {}
+_TONE_RATE = 44100
+
+def _synth(freq: int, ms: int, amp: float) -> bytes:
+    """Сырые 16-битные сэмплы мягкого тона (freq=0 — тишина)."""
+    import math
+    n = max(1, int(_TONE_RATE * ms / 1000))
+    fade_in = int(_TONE_RATE * 0.012)
+    fade_out = max(1, int(_TONE_RATE * min(0.09, ms / 1000 * 0.4)))
+    out = bytearray()
+    for i in range(n):
+        if not freq:
+            out += b"\x00\x00"
+            continue
+        env = 1.0
+        if i < fade_in:
+            env = i / fade_in
+        elif i > n - fade_out:
+            env = max(0.0, (n - i) / fade_out) ** 1.5
+        val = int(amp * 32767 * env * math.sin(2 * math.pi * freq * i / _TONE_RATE))
+        out += int(val).to_bytes(2, "little", signed=True)
+    return bytes(out)
+
+def _wav_bytes(parts) -> bytes:
+    """parts: [(частота, мс, громкость), …] — один цельный WAV в памяти."""
+    import io
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(_TONE_RATE)
+        wf.writeframes(b"".join(_synth(f, ms, a) for f, ms, a in parts))
+    return buf.getvalue()
+
+def _tone(freq: int, ms: int, amp: float = 0.10) -> bytes:
+    key = (freq, ms, amp)
+    if key not in _TONE_CACHE:
+        try:
+            _TONE_CACHE[key] = _wav_bytes([(freq, ms, amp)])
+        except Exception:
+            _TONE_CACHE[key] = None
+    return _TONE_CACHE[key]
+
+def _play(data) -> None:
     try:
-        winsound.Beep(freq, ms)
+        if data:
+            winsound.PlaySound(data, winsound.SND_MEMORY | winsound.SND_ASYNC)
+        else:
+            sys.stdout.write('\a'); sys.stdout.flush()
     except Exception:
         sys.stdout.write('\a'); sys.stdout.flush()
 
+def beep(freq: int, ms: int) -> None:
+    global SOUND_ENABLED
+    if not SOUND_ENABLED:
+        return
+    _play(_tone(freq, ms))
+
+def ready_chime() -> None:
+    """«Модель готова»: два мягких тона одним звуком.
+
+    Раньше это были два отдельных PlaySound подряд: под нагрузкой второй
+    перебивал первый, и сигнал звучал растянуто. Теперь один WAV.
+    """
+    global SOUND_ENABLED
+    if not SOUND_ENABLED:
+        return
+    data = _wav_bytes([(880, 90, 0.055), (0, 70, 0.0), (1320, 150, 0.05)])
+    _play(data)
+
+# ---------- Куда вставлять ----------
+# Запоминаем окно, активное в момент старта записи: пока идёт распознавание,
+# можно кликнуть в другое место, а текст должен появиться там, куда диктовали.
+_target_hwnd = 0
+
+def _foreground_hwnd() -> int:
+    try:
+        return int(ctypes.windll.user32.GetForegroundWindow())
+    except Exception:
+        return 0
+
+def _refocus(hwnd: int) -> None:
+    if not hwnd:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        if user32.GetForegroundWindow() != hwnd:
+            user32.SetForegroundWindow(hwnd)
+            print(">> фокус возвращён в окно, где началась диктовка", flush=True)
+            time.sleep(0.05)
+    except Exception:
+        pass
+
+# ---------- Индикатор записи ----------
+# Пока идёт запись, поверх всех окон висит маленькая плашка с волной
+# (rec_indicator.py). Это отдельный процесс: tkinter живёт в своём потоке и
+# не мешает ни записи, ни распознаванию, а при падении индикатора диктант
+# продолжает работать.
+_indicator_proc = None
+_indicator_stop_file = None
+_indicator_lock = threading.Lock()
+
+def _show_indicator() -> None:
+    global _indicator_proc, _indicator_stop_file
+    script = pathlib.Path(__file__).with_name("rec_indicator.py")
+    if not script.exists():
+        return
+    with _indicator_lock:
+        if _indicator_proc is not None and _indicator_proc.poll() is None:
+            return
+        try:
+            stop_file = os.path.join(
+                tempfile.gettempdir(), f"vd_indicator_stop_{os.getpid()}.flag"
+            )
+            try:
+                os.remove(stop_file)
+            except OSError:
+                pass
+            _indicator_stop_file = stop_file
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            _indicator_proc = subprocess.Popen(
+                [sys.executable, str(script), "--stop-file", stop_file],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=flags,
+            )
+            print(">> индикатор записи: показан", flush=True)
+        except Exception as e:
+            _indicator_proc = None
+            print(">> индикатор записи не запустился:", e, flush=True)
+
+def _hide_indicator() -> None:
+    global _indicator_proc, _indicator_stop_file
+    with _indicator_lock:
+        if _indicator_proc is None:
+            return
+        try:
+            _indicator_proc.terminate()
+        except Exception:
+            pass
+        _indicator_proc = None
+        if _indicator_stop_file:
+            try:
+                os.remove(_indicator_stop_file)
+            except OSError:
+                pass
+            _indicator_stop_file = None
+
 # ---------- Запись ----------
 def _trim_audio(audio: np.ndarray) -> np.ndarray | None:
-    """Отрезает тишину по краям (с запасом 0.1 с). None, если внутри только тишина."""
-    idx = np.where(np.abs(audio) > SILENCE_THRESHOLD)[0]
+    """Отрезает тишину по краям, не задевая тихие слова.
+
+    Порог здесь гораздо ниже, чем у распознавания речи: последнее слово
+    часто произносится тише и раньше отрезалось. Сзади оставляем запас
+    побольше (0.45 с) — модели нужен хвост, чтобы дослышать окончание.
+    """
+    idx = np.where(np.abs(audio) > TRIM_THRESHOLD)[0]
     if len(idx) == 0:
         return None
-    lo = max(0, idx[0] - SAMPLE_RATE // 10)
-    hi = min(len(audio), idx[-1] + SAMPLE_RATE // 10)
+    lo = max(0, idx[0] - int(SAMPLE_RATE * TRIM_PAD_HEAD_SEC))
+    hi = min(len(audio), idx[-1] + int(SAMPLE_RATE * TRIM_PAD_TAIL_SEC))
     return audio[lo:hi]
 
 def _emit_segment(chunks: list[np.ndarray], on_segment, meta=None) -> None:
@@ -467,23 +742,52 @@ def _fix_terminal_punct(text: str, meta=None) -> str:
         return t[:-1].rstrip()
     return text
 
-def _defer_dot(text: str, meta=None) -> bool:
-    """Правда ли, что точку нужно дописать ПОЗЖЕ, когда прояснится пауза.
+def _continues(text: str) -> bool:
+    """Правда ли, что кусок НАЧИНАЕТСЯ с продолжения предыдущей фразы.
 
-    Откладываем только одну ситуацию: движок точку не поставил, фраза по
-    словам закончена, а ясно ли это по паузе — мы ещё не знаем. Тогда текст
-    вставляется сразу, а точка приезжает следом, как только пауза дозреет.
+    Работает только по первому слову: вводное («Наверное»), количество,
+    мера («часов»), цифра, неопределённое местоимение («какой-то»).
+    """
+    s = text.lstrip(" «\"'([{—–-")
+    if not s:
+        return False
+    w = s.split()[0].lower()
+    while w and w[0] in ".,;:!?)»»”’":
+        w = w[1:]
+    while w and w[-1] in ".,;:!?«»“’":
+        w = w[:-1]
+    if not w:
+        return False
+    if w.isdigit():
+        return True
+    if any(w.endswith(sfx) for sfx in ("-то", "-нибудь", "-либо")):
+        return True
+    return w in _CONT_START
+
+def _defer_dot(text: str, meta=None) -> bool:
+    """Правда ли, что знак в конце куска надо решить ПОЗЖЕ.
+
+    Откладываются два случая:
+      * точки нет, фраза по словам закончена, а пауза ещё не ясна —
+        как раньше, точка приезжает следом;
+      * точка ЕСТЬ (модель поставила её по интонации на паузе) — но кусок
+        может быть серединой фразы: «Потратил. Наверное, часов пять» должно
+        стать «Потратил, наверное, часов пять». Решение принимается, когда
+        придёт следующий кусок: его начало показывает, продолжение ли это.
+    Вопрос/восклицание и конец записи — финальны, их не откладываем.
     """
     if not meta:
         return False
     t = text.rstrip()
-    if not t or t.endswith(("!", "?", "…", ".")):
+    if not t:
         return False
-    if not _looks_finished(t):
+    if t.endswith(("!", "?", "…")):
         return False
-    if meta.get("final") or meta.get("resumed") is not None:
-        return False                    # решить можно прямо сейчас
-    return True
+    if meta.get("final"):
+        return False
+    if t.endswith("."):
+        return _looks_finished(t)       # «Я пошёл и.» — сразу к правке
+    return _looks_finished(t) and meta.get("resumed") is None
 
 def _dot_decision(meta, now: float) -> str:
     """Решение по отложенной точке: 'wait' / 'add' / 'skip'."""
@@ -496,31 +800,74 @@ def _dot_decision(meta, now: float) -> str:
         return "add" if now >= meta["last_loud"] + SENTENCE_GAP_SEC else "wait"
     return "add" if (resumed - meta["last_loud"]) >= SENTENCE_GAP_SEC else "skip"
 
-def _flush_dot() -> None:
-    """Дописывает отложенную точку, когда пауза дозрела до конца фразы.
+def _add_dot(reason: str) -> None:
+    """Вставляет отложенную точку."""
+    try:
+        paste_text(".", join=True)
+        print(f"[dbg] точка дописана — {reason}", flush=True)
+    except Exception:
+        print(">> не дописалась точка:", flush=True)
+        traceback.print_exc()
 
-    Живёт в потоке вставки: таймер гоняется, пока точка не решится. Если
-    пользователь успел сам что-то напечатать — в чужое место не лезем.
+def _flush_dot(next_text: str | None = None) -> None:
+    """Решает судьбу отложенного знака: точка, запятая или ничего.
+
+    next_text — начало следующего куска, если он уже пришёл. По нему видно,
+    продолжается ли фраза (вводное слово, количество, мера -> запятая),
+    иначе точка модели восстанавливается. Без next_text (таймер) решаем
+    только когда фразу продолжать нечем: запись кончилась либо истёк
+    предохранитель. Живёт в потоке вставки; распознавание не ждёт.
     """
-    global _PENDING_DOT
+    global _PENDING_DOT, _JOIN_NEXT
     p = _PENDING_DOT
     if not p:
         return
+    now = time.monotonic()
     if _user_typed:
         print("[dbg] точка не дописана — юзер сам печатал", flush=True)
         _PENDING_DOT = None
         return
-    decision = _dot_decision(p["meta"], time.monotonic())
-    if decision == "wait":
+    if not _looks_finished(p["text"]):
+        print("[dbg] точка убрана — фраза не закончена", flush=True)
+        _PENDING_DOT = None
         return
-    _PENDING_DOT = None
-    if decision == "add":
-        try:
-            paste_text(".", join=True)
-            print("[dbg] точка дописана — пауза концевая", flush=True)
-        except Exception:
-            print(">> не дописалась точка:", flush=True)
-            traceback.print_exc()
+    meta = p["meta"]
+    model_dot = p.get("model_dot")
+
+    if next_text is not None:
+        if _continues(next_text):
+            _PENDING_DOT = None
+            _JOIN_NEXT = True
+            print("[dbg] точка -> запятая — фраза продолжается", flush=True)
+            return
+        _PENDING_DOT = None
+        if model_dot:
+            _add_dot("точка модели — новое предложение")
+            return
+        decision = _dot_decision(meta, now)
+        if decision == "add":
+            _add_dot("пауза концевая")
+        elif decision == "skip":
+            print("[dbg] точка не поставлена — пауза короткая", flush=True)
+        # «wait» при уже пришедшем тексте не бывает — знак просто не ставим
+        return
+
+    # таймер: продолжения ещё не видели
+    waited = now - meta["last_loud"]
+    off = not _recording.is_set()
+    if meta.get("resumed") is not None and not off:
+        return                       # речь возобновилась — кусок уже в пути
+    if off and (meta.get("resumed") is None or waited >= TEXT_TAIL_SEC):
+        _PENDING_DOT = None
+        _add_dot("пауза концевая / запись окончена" if meta.get("resumed") is None
+                 else "запись окончена, кусок не пришёл")
+        return
+    if waited >= PENDING_MAX_SEC:
+        _PENDING_DOT = None
+        _add_dot("предохранитель: слишком долго ждали")
+        return
+    # пауза внутри живой записи — ждём следующий кусок: вдруг это
+    # продолжение фразы, и точка превратится в запятую
 
 def record(sid: int, duration: float | None = None, on_segment=None) -> np.ndarray | None:
     """Записывает звук, пока не отпустят хоткей (или duration секунд).
@@ -556,6 +903,8 @@ def record(sid: int, duration: float | None = None, on_segment=None) -> np.ndarr
                              blocksize=block_n) as stream:
             t0 = time.monotonic()
             last_loud = t0
+            peak = 0
+            noise_rms = 0.0     # оценка фонового шума, чтобы слышать шёпот
             while _recording.is_set() and _session == sid:
                 data, overflowed = stream.read(block_n)
                 if overflowed:
@@ -563,12 +912,33 @@ def record(sid: int, duration: float | None = None, on_segment=None) -> np.ndarr
                     print(">> переполнение буфера микрофона — потерялся кусок звука",
                           flush=True)
                 data = data.copy()
+                if INPUT_GAIN != 1.0:
+                    # усиление до порога и до распознавания: тихая речь
+                    # становится слышнее модели, пики аккуратно ограничиваем
+                    data = np.clip(
+                        data.astype(np.int32) * INPUT_GAIN, -32768, 32767
+                    ).astype(np.int16)
+                bpeak = int(np.abs(data).max())
+                peak = max(peak, bpeak)
+                brms = float(np.sqrt(np.mean(
+                    np.square(data.astype(np.float32)))))
+                # Фон подстраивается сам: тихие блоки быстро опускают оценку,
+                # громкие поднимают её очень медленно. Иначе в тишине порог
+                # оказывался выше шёпота, и запись считалась тишиной.
+                if noise_rms == 0.0:
+                    noise_rms = brms
+                elif brms > noise_rms * 1.5:
+                    noise_rms = noise_rms * 0.995 + brms * 0.005
+                else:
+                    noise_rms = noise_rms * 0.9 + brms * 0.1
+                speech_level = max(SPEECH_RMS_MIN, noise_rms * NOISE_RMS_FACTOR)
+                is_speech = brms > speech_level or bpeak > SILENCE_THRESHOLD
                 if on_segment is None:
                     blocks.append(data)
                 else:
                     pending.append(data)
                     pending_sec += BLOCK_SEC
-                if int(np.abs(data).max()) > SILENCE_THRESHOLD:
+                if is_speech:
                     # речь пошла после паузы — фиксируем в метке куска
                     if not heard_speech and pending_meta is not None:
                         pending_meta["resumed"] = time.monotonic()
@@ -628,6 +998,8 @@ def record(sid: int, duration: float | None = None, on_segment=None) -> np.ndarr
         if _session == sid:
             _recording.clear()
         beep(660, 80)
+        print(f">> запись: {time.monotonic() - t0:.1f} c, пик {peak} "
+              f"(порог речи {SILENCE_THRESHOLD})", flush=True)
 
         if on_segment is not None:
             # хвост: всё, что не успело уйти куском. Здесь критерий мягче —
@@ -661,6 +1033,25 @@ def save_wav(path: str, audio: np.ndarray) -> None:
         wf.writeframes(audio.tobytes())
 
 # ---------- Транскрипция ----------
+TARGET_PEAK = 10000        # к какому пику приводим звук перед распознаванием
+MAX_AUTO_GAIN = 24.0       # предел автоматического усиления
+
+def _normalize_audio(audio: np.ndarray) -> np.ndarray:
+    """Выравнивает громкость перед распознаванием.
+
+    Шёпот и тихая запись иначе приходят в модель слишком слабыми. Тянем пик
+    к TARGET_PEAK, но не больше MAX_AUTO_GAIN раз: громкую речь не трогаем,
+    шум не раздуваем до бесконечности.
+    """
+    a = audio.astype(np.float32)
+    peak = float(np.abs(a).max()) if len(a) else 0.0
+    if peak < 1.0:
+        return audio
+    gain = min(TARGET_PEAK / peak, MAX_AUTO_GAIN)
+    if gain <= 1.05:
+        return audio
+    return np.clip(a * gain, -32768, 32767).astype(np.int16)
+
 def split_on_silence(audio: np.ndarray, max_sec: float = 20.0,
                      min_silence_sec: float = 0.5) -> list[np.ndarray]:
     max_len = int(max_sec * SAMPLE_RATE)
@@ -686,7 +1077,7 @@ def split_on_silence(audio: np.ndarray, max_sec: float = 20.0,
 
 def transcribe_whisper(model, audio: np.ndarray, lang: str | None) -> str:
     # массив отдаём напрямую: без temp-файла и без ffmpeg
-    samples = audio.astype(np.float32) / 32768.0
+    samples = _normalize_audio(audio).astype(np.float32) / 32768.0
     segments, info = model.transcribe(
         samples,
         language=None if lang in (None, "", "auto") else lang,
@@ -698,6 +1089,24 @@ def transcribe_whisper(model, audio: np.ndarray, lang: str | None) -> str:
     if lang in (None, "", "auto"):
         print(f">> язык: {info.language} ({info.language_probability:.0%})", flush=True)
     return text
+
+def _gigaam_text(decoded) -> str:
+    """Текст из ответа GigaAM в любом формате.
+
+    v3 (одна голова): _decode -> [(текст, слова)], transcribe -> строка.
+    v4 (две головы, raw и e2e): _decode/transcribe -> {"e2e": [...],
+    "raw": [...]}. Берём e2e — там пунктуация и нормализация.
+    """
+    if isinstance(decoded, dict):
+        items = decoded.get("e2e") or next(iter(decoded.values()))
+        if hasattr(items, "text"):
+            return str(items.text)
+        return str(items[0][0]) if items else ""
+    if hasattr(decoded, "text"):
+        return str(decoded.text)
+    if isinstance(decoded, (list, tuple)) and decoded:
+        return str(decoded[0][0])
+    return str(decoded)
 
 def _gigaam_one(model, audio: np.ndarray) -> str:
     """Одна расшифровка GigaAM напрямую из тензора.
@@ -713,8 +1122,8 @@ def _gigaam_one(model, audio: np.ndarray) -> str:
         length = torch.full([1], wav.shape[-1], device=model._device)
         with torch.inference_mode():
             encoded, encoded_len = model.forward(wav, length)
-            text, _ = model._decode(encoded, encoded_len, length, False)[0]
-        return str(text).strip()
+            decoded = model._decode(encoded, encoded_len, length, False)
+        return _gigaam_text(decoded).strip()
     except Exception as e:
         # запасной путь — как раньше, через файл
         print(f"[dbg] быстрый путь не сработал ({e}), пишу wav", flush=True)
@@ -723,13 +1132,21 @@ def _gigaam_one(model, audio: np.ndarray) -> str:
         os.close(fd)
         try:
             save_wav(path, audio)
-            return str(model.transcribe(path)).strip()
+            return _gigaam_text(model.transcribe(path)).strip()
         finally:
             try: os.remove(path)
             except OSError: pass
 
 def transcribe_gigaam(model, audio: np.ndarray, lang: str | None) -> str:
-    return " ".join(t for t in (_gigaam_one(model, c) for c in split_on_silence(audio)) if t)
+    # Выравниваем громкость ДО разрезания на длинные куски: иначе шёпот
+    # (тихий почти везде) считался тишиной, и разрез попадал посреди слова.
+    audio = _normalize_audio(audio)
+    return " ".join(
+        t for t in (
+            _gigaam_one(model, _normalize_audio(c))
+            for c in split_on_silence(audio)
+        ) if t
+    )
 
 # ---------- Хоткей ----------
 def _maybe_drop_space(key, combo_key) -> None:
@@ -739,8 +1156,19 @@ def _maybe_drop_space(key, combo_key) -> None:
 
     Клавиша самого хоткея сюда не попадает: нажал-стоп / нажал-старт —
     значит, продолжаем думать одной фразой и пишем через пробел и строчную.
+
+    Эхо собственной вставки (SendInput виден pynput) отфильтровывается
+    отдельно и БЕЗ условий: под нагрузкой GigaAM события приходят с
+    опозданием в секунды и пауз-защита их уже не ловит.
     """
     global _need_space, _need_capital, _user_typed
+    if _echo_take(key):
+        return                       # это наш символ, а не рука человека
+    if key == keyboard.Key.enter:
+        # Enter — второй стоп записи. После окончания фразы он не должен
+        # отменять пробел перед следующим текстом: иначе куски склеивались
+        # («Привет.Как дела»), особенно когда запись прервали Enter'ом.
+        return
     if _pasting:
         return
     if time.monotonic() - _paste_done_at <= 0.5 or key == combo_key:
@@ -749,7 +1177,7 @@ def _maybe_drop_space(key, combo_key) -> None:
     _user_typed = True        # и не дописываем ему точку в чужое место
     if _need_space:
         _need_space = False
-        print("[dbg] юзер нажал клавишу — пробел не нужен", flush=True)
+        print(f"[dbg] юзер нажал {key} — пробел не нужен", flush=True)
 
 def parse_combo(hotkey: str) -> dict:
     tokens = [t.strip().lower() for t in hotkey.split("+") if t.strip()]
@@ -836,18 +1264,19 @@ def run_hotkey_loop(hotkey: str, on_start, on_stop, mode: str = "toggle"):
         print(f">> хоткей: {hotkey}", flush=True)
         # окна у демона нет — поэтому сигналом сообщаем, что хоткей реально
         # повешен. До этого сигнала нажатия правого Ctrl никто не ловит.
-        beep(880, 120)
-        time.sleep(0.09)
-        beep(1320, 200)
+        # сигналом сообщаем, что хоткей реально повешен. До этого сигнала
+        # нажатия правого Ctrl никто не ловит.
+        ready_chime()
         listener.join()
 
 # ---------- Main ----------
 def main() -> int:
-    global PASTE_MODE, _session, LIVE_GAP_SEC, LIVE_MAX_SEC, SENTENCE_GAP_SEC, PASTE_PAUSE, SILENCE_TIMEOUT_SEC
+    global PASTE_MODE, _session, LIVE_GAP_SEC, LIVE_MAX_SEC, SENTENCE_GAP_SEC, PASTE_PAUSE, SILENCE_TIMEOUT_SEC, INPUT_DEVICE, SILENCE_THRESHOLD, INPUT_GAIN
     setup_log()          # консоль могут закрыть — оставляем копию в файле
 
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="small", help="Whisper-модель: tiny/base/small/medium")
+    ap.add_argument("--model", default="small", help="Whisper-модель: tiny/base/small/medium; "
+                    "для GigaAM можно v4_rnnt (по умолчанию), v4_ctc, v3_e2e_rnnt")
     ap.add_argument("--engine", default="gigaam", choices=["whisper", "gigaam"],
                     help="движок распознавания (по умолчанию gigaam)")
     ap.add_argument("--lang", default="ru", help="язык: ru, en, auto (по умолчанию ru)")
@@ -856,12 +1285,15 @@ def main() -> int:
                     help="toggle: нажал-старт/нажал-стоп; push: зажал-говоришь")
     ap.add_argument("--paste", default="unicode", choices=["unicode", "ctrlv", "shiftins"],
                     help="способ вставки: unicode (посимвольно, без Ctrl), ctrlv, shiftins")
-    ap.add_argument("--no-live", action="store_true",
-                    help="без стриминга: распознаём всё после стопа (как раньше)")
+    ap.add_argument("--live", action="store_true",
+                    help="стриминг: распознавать и вставлять куски прямо во "
+                         "время речи (по умолчанию текст появляется только "
+                         "после остановки записи)")
+    ap.add_argument("--no-live", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--live-fast", action="store_true",
-                    help="режим реального времени: режем чаще (пауза 0.35 с, "
-                         "после 3 с ловим короткую паузу) — текст появляется "
-                         "быстрее, куски короче")
+                    help="стриминг в режиме реального времени: режем чаще "
+                         "(пауза 0.35 с, после 3 с ловим короткую паузу) — "
+                         "текст появляется быстрее, куски короче; включает --live")
     ap.add_argument("--live-gap", type=float, default=None,
                     help="пауза в речи, по которой режем кусок, сек "
                          "(по умолчанию 0.5, с --live-fast 0.35)")
@@ -875,6 +1307,17 @@ def main() -> int:
                     help="пауза, после которой точка считается концом "
                          f"предложения, сек (по умолчанию {SENTENCE_GAP_SEC}; "
                          "меньше — точек будет больше, больше — меньше)")
+    ap.add_argument("--silence-threshold", type=int, default=SILENCE_THRESHOLD,
+                    help="порог тишины: блок громче этого считается речью "
+                         f"(по умолчанию {SILENCE_THRESHOLD}; ниже — чувствительнее, "
+                         "если микрофон тихий)")
+    ap.add_argument("--device", type=int, default=-1,
+                    help="номер входного устройства из --list-devices "
+                         "(по умолчанию -1 — системное по умолчанию)")
+    ap.add_argument("--gain", type=float, default=INPUT_GAIN,
+                    help="усиление микрофона, раз (по умолчанию "
+                         f"{INPUT_GAIN:g}; больше — громче для модели, "
+                         "заметнее и фоновый шум)")
     ap.add_argument("--priority", default="high",
                     choices=["normal", "above", "high"],
                     help="приоритет процесса: high — распознавание не ждёт "
@@ -887,6 +1330,8 @@ def main() -> int:
     ap.add_argument("--threads", type=int, default=8,
                     help="потоки распознавания (по умолчанию 8; пробовал 16 — "
                          "на этом CPU выигрыш нестабилен из-за троттлинга)")
+    ap.add_argument("--mute", action="store_true",
+                    help="выключить звуковые сигналы (beep) приложения")
     ap.add_argument("--style", action="store_true",
                     help="переписать распознанный текст манерой Жириновского "
                          "(../zhirinovsky/style.py) перед вставкой")
@@ -901,6 +1346,8 @@ def main() -> int:
     ap.add_argument("--file", help="расшифровать готовый файл (wav) выбранным движком")
     ap.add_argument("--list-devices", action="store_true")
     args = ap.parse_args()
+    global SOUND_ENABLED
+    SOUND_ENABLED = not args.mute
     PASTE_MODE = args.paste
     if args.live_fast:
         LIVE_GAP_SEC = 0.35     # режем на первой же заметной паузе
@@ -912,6 +1359,9 @@ def main() -> int:
     SENTENCE_GAP_SEC = max(0.1, args.sentence_gap)
     PASTE_PAUSE = max(0.0, args.paste_pause)
     SILENCE_TIMEOUT_SEC = max(1.0, args.silence_timeout)
+    INPUT_DEVICE = None if args.device < 0 else args.device
+    SILENCE_THRESHOLD = max(1, args.silence_threshold)
+    INPUT_GAIN = max(0.25, args.gain)
 
     if args.list_devices:
         for i, d in enumerate(sd.query_devices()):
@@ -940,13 +1390,24 @@ def main() -> int:
         engine_model = WhisperModel(args.model, device="cpu", compute_type="int8", **kw)
         do_transcribe = lambda audio, lang: transcribe_whisper(engine_model, audio, lang)
     else:
-        name = args.model if args.model.startswith("v3") else "v3_e2e_rnnt"
+        name = args.model if args.model.startswith("v") else "v4_rnnt"
         print(f">> загрузка GigaAM '{name}'...", flush=True)
         if threads:
             import torch
             torch.set_num_threads(threads)
         import gigaam
-        engine_model = gigaam.load_model(name)
+        try:
+            engine_model = gigaam.load_model(name)
+        except Exception as e:
+            # Веса v4 качаются с сервера Сбера при первом запуске. Если сети
+            # нет (или сервер недоступен), приложение не должно остаться без
+            # распознавания: v3 уже лежит в кэше и работает офлайн.
+            fallback = "v3_e2e_rnnt"
+            if name == fallback:
+                raise
+            print(f">> не удалось загрузить '{name}': {e}", flush=True)
+            print(f">> пробую запасную '{fallback}' (она уже в кэше)...", flush=True)
+            engine_model = gigaam.load_model(fallback)
         do_transcribe = lambda audio, lang: transcribe_gigaam(engine_model, audio, lang)
     print(f">> движок готов (потоки: {threads or 'по умолчанию'})", flush=True)
 
@@ -986,9 +1447,14 @@ def main() -> int:
         print(">> прогрев не удался:", e, flush=True)
 
     # демон
-    live = not args.no_live
+    # По умолчанию текст появляется только после остановки записи: так
+    # проще читать и меньше шансов, что распознавание вставит кусок не туда.
+    # --live (или --live-fast) возвращает стриминг по ходу речи.
+    live = args.live or args.live_fast
+    print(f">> микрофон: {'системный по умолчанию' if INPUT_DEVICE is None else INPUT_DEVICE}"
+          f", порог речи {SILENCE_THRESHOLD}, усиление x{INPUT_GAIN:g}", flush=True)
     print(f">> диктант запущен (режим: {args.mode}"
-          f"{', стриминг' if live else ', без стриминга'}). Выход: Ctrl+C", flush=True)
+          f"{', стриминг' if live else ', текст после остановки'}). Выход: Ctrl+C", flush=True)
 
     # ---------- стиль и голос ----------
     zh_root = pathlib.Path(__file__).resolve().parent.parent / "zhirinovsky"
@@ -1104,15 +1570,19 @@ def main() -> int:
                 continue
             # метка идёт в очередь раньше текста — пара не разъезжается
             meta = _META_QUEUE.get() if not _META_QUEUE.empty() else None
-            _flush_dot()                 # точка прошлой фразы — до новой
+            # знак прошлой фразы решаем по НАЧАЛУ этой: продолжение ->
+            # запятая, иначе точка модели восстанавливается
+            _flush_dot(text)
             try:
+                _refocus(_target_hwnd)
                 paste_text(text)
             except Exception:
                 print(">> ошибка вставки:", flush=True)
                 traceback.print_exc()
                 continue
             if meta and meta.get("pending_dot"):
-                _PENDING_DOT = {"meta": meta, "text": text}
+                _PENDING_DOT = {"meta": meta, "text": text,
+                                "model_dot": bool(meta.get("model_dot"))}
 
     def recognizer():
         """Единственный поток распознавания: куски идут строго по порядку.
@@ -1131,9 +1601,17 @@ def main() -> int:
                 t0 = time.monotonic()
                 text = do_transcribe(seg, args.lang)
                 dt = time.monotonic() - t0
-                # Точку решаем по возможности сразу; если пауза ещё не ясна —
-                # текст уходит сразу, а точка допишется позже (_defer_dot).
+                # Знак в конце откладываем, когда по нему ещё можно ошибиться:
+                # точка модели могла родиться на паузе ВНУТРИ фразы. Текст
+                # уходит сразу (без точки), а знак решится, когда придёт
+                # следующий кусок — по его началу (_flush_dot).
                 defer = _defer_dot(text, meta)
+                model_dot = defer and text.rstrip().endswith(".")
+                if model_dot:
+                    t = text.rstrip()
+                    while t.endswith("."):
+                        t = t[:-1].rstrip()
+                    text = t
                 if not defer:
                     text = _fix_terminal_punct(text, meta)
                 mark = " +точка позже" if defer else ""
@@ -1142,6 +1620,7 @@ def main() -> int:
                 if text:
                     m = dict(meta) if meta else {}
                     m["pending_dot"] = defer
+                    m["model_dot"] = model_dot
                     _META_QUEUE.put(m)
                     route(text)
             except Exception:
@@ -1156,15 +1635,38 @@ def main() -> int:
         threading.Thread(target=speaker, daemon=True).start()
 
     def start():
-        global _session
+        global _session, _target_hwnd
         if _recording.is_set():
             return
+        _target_hwnd = _foreground_hwnd()
         _session += 1
         _recording.set()
+        _show_indicator()
+        threading.Thread(target=_watch_indicator, args=(_session, stop), daemon=True).start()
         threading.Thread(target=_worker, args=(_session,), daemon=True).start()
+
+    def _watch_indicator(sid, stop_fn):
+        """Если плашку закрыли крестиком — останавливаем и запись."""
+        while _recording.is_set() and _session == sid:
+            with _indicator_lock:
+                proc = _indicator_proc
+                stop_file = _indicator_stop_file
+            if proc is None:
+                return
+            if proc.poll() is not None:
+                if stop_file and os.path.exists(stop_file):
+                    try:
+                        os.remove(stop_file)
+                    except OSError:
+                        pass
+                    print(">> плашку закрыли крестиком — останавливаю запись", flush=True)
+                    stop_fn()
+                return
+            time.sleep(0.15)
 
     def stop():
         _recording.clear()
+        _hide_indicator()
         if not _QUEUE.empty() or not _PASTE_QUEUE.empty():
             print(">> запись окончена, дописываю остаток...", flush=True)
 
@@ -1176,9 +1678,17 @@ def main() -> int:
             sent[0] += 1
             _QUEUE.put((seg, meta))
 
-        audio = record(sid, on_segment=on_segment if live else None)
+        try:
+            audio = record(sid, on_segment=on_segment if live else None)
+        finally:
+            # запись могла закончиться сама (тишина, лимит) — плашку убираем
+            # в любом случае, даже если распознавание ещё дописывает хвост.
+            # Но только если это всё ещё наша сессия: пока старая запись
+            # дописывала хвост, могла стартовать новая со своим индикатором.
+            if _session == sid:
+                _hide_indicator()
         if audio is not None:
-            _QUEUE.put((audio, None))   # режим --no-live: кусок один, целиком
+            _QUEUE.put((audio, None))   # без стриминга: кусок один, целиком
         elif live and sent[0] == 0:
             print(">> речь не распознана", flush=True)
         elif not live:
@@ -1197,12 +1707,15 @@ def main() -> int:
                 print(">> петля хоткея упала, перезапуск через 2 с:", flush=True)
                 traceback.print_exc()
                 _recording.clear()
+                _hide_indicator()
                 time.sleep(2)
                 continue
             print(">> слушатель хоткея остановился — перезапускаю", flush=True)
             _recording.clear()
+            _hide_indicator()
             time.sleep(1)
     except KeyboardInterrupt:
+        _hide_indicator()
         print("\n>> выходим", flush=True)
     return 0
 

@@ -116,7 +116,8 @@ check("нет кусков", len(segs) == 0, f"{len(segs)}")
 print("4) короткая фраза до стопа")
 segs = run([LOUD] * 4 + [QUIET] * 3)
 check("один кусок", len(segs) == 1, f"{len(segs)}")
-check("длина ~0.5 c", len(segs) == 1 and 0.3 <= len(segs[0]) / dictate.SAMPLE_RATE <= 0.7,
+check("длина ~0.7 c (речь + запас на хвост)",
+      len(segs) == 1 and 0.3 <= len(segs[0]) / dictate.SAMPLE_RATE <= 0.9,
       f"{[round(len(s)/dictate.SAMPLE_RATE,2) for s in segs]}")
 
 # ---------- 4b. щелчок в тишине не должен уходить в распознавание ----------
@@ -287,8 +288,12 @@ check("пауза ещё не ясна — точку откладываем",
       dictate._defer_dot("Конец фразы", unknown) is True)
 check("решить можно сразу — не откладываем",
       dictate._defer_dot("Конец фразы", long_) is False)
-check("точка уже стоит — нечего откладывать",
-      dictate._defer_dot("Конец фразы.", unknown) is False)
+check("точка модели откладывается — вдруг фраза продолжится",
+      dictate._defer_dot("Конец фразы.", unknown) is True)
+check("точка после незаконченного слова не откладывается",
+      dictate._defer_dot("Я пошёл и.", unknown) is False)
+check("восклицание не откладываем",
+      dictate._defer_dot("Ура!", unknown) is False)
 check("незаконченное слово — не откладываем",
       dictate._defer_dot("Я пошёл и", unknown) is False)
 check("вопрос — не откладываем", dictate._defer_dot("Ты там?", unknown) is False)
@@ -326,6 +331,104 @@ check("правый Ctrl сюда не идёт",
 dictate._recording.clear()
 check("после сброса снова не стопает",
       dictate._enter_stops(kb.Key.enter) is False)
+
+# ---------- 12. точка на паузе внутри фразы -> запятая ----------
+# Сценарий бага: «Потратил [пауза] Наверное, часов пять...». Модель ставит
+# точку по интонации паузы, но фраза продолжается — знак должен решиться
+# по началу следующего куска.
+print("12) точка -> запятая по продолжению фразы")
+
+check("вводное слово в начале куска — продолжение",
+      dictate._continues("Наверное, часов пять") is True)
+check("мера количества — продолжение",
+      dictate._continues("часов пять") is True)
+check("цифра — продолжение", dictate._continues("5 минут назад") is True)
+check("неопределённое местоимение — продолжение",
+      dictate._continues("«Какой-то» случай") is True)
+check("новое предложение — не продолжение",
+      dictate._continues("Сходи в магазин") is False)
+check("вопрос — не продолжение",
+      dictate._continues("Что дальше?") is False)
+check("предлог в начале — не продолжение (новое предложение)",
+      dictate._continues("В магазин сходи") is False)
+
+pasted.clear()
+dictate._need_space = False
+dictate._need_capital = True
+dictate._pasting = False
+dictate._paste_done_at = 0.0
+dictate._user_typed = False
+dictate._PENDING_DOT = None
+dictate._JOIN_NEXT = False
+
+# сам баг: точку модели подержали, пришло продолжение
+meta12 = {"last_loud": clock.t, "resumed": None, "model_dot": True}
+dictate.paste_text("Потратил")
+dictate._PENDING_DOT = {"meta": meta12, "text": "Потратил", "model_dot": True}
+dictate._flush_dot("Наверное, часов пять на то, чтобы его допилить")
+check("решение — склеить запятой", dictate._JOIN_NEXT is True,
+      f"_JOIN_NEXT={dictate._JOIN_NEXT}")
+dictate.paste_text("Наверное, часов пять на то, чтобы его допилить")
+check("«Потратил, наверное, часов пять...»",
+      pasted == ["Потратил", ", наверное, часов пять на то, чтобы его допилить"],
+      f"{pasted}")
+
+# продолжения нет — точка модели восстанавливается
+pasted.clear()
+dictate._need_space = False
+dictate._need_capital = True
+dictate._user_typed = False
+dictate._PENDING_DOT = None
+dictate._JOIN_NEXT = False
+meta12b = {"last_loud": clock.t, "resumed": None, "model_dot": True}
+dictate.paste_text("Всё готово")
+dictate._PENDING_DOT = {"meta": meta12b, "text": "Всё готово", "model_dot": True}
+dictate._flush_dot("Сходи в магазин")
+check("точка восстановлена перед новым предложением",
+      pasted == ["Всё готово", "."], f"{pasted}")
+dictate.paste_text("Сходи в магазин")
+check("новое предложение — с заглавной и пробелом",
+      pasted == ["Всё готово", ".", " Сходи в магазин"], f"{pasted}")
+
+# пока запись идёт, таймер точку не решает — ждём следующий кусок
+pasted.clear()
+dictate._user_typed = False
+meta12c = {"last_loud": clock.t - 5.0, "resumed": None}   # пауза уже длинная
+dictate._PENDING_DOT = {"meta": meta12c, "text": "Подумал", "model_dot": True}
+dictate._recording.set()
+clock.t += 1.0
+dictate._flush_dot()
+check("запись идёт — таймер точку не решает",
+      dictate._PENDING_DOT is not None and pasted == [], f"{pasted}")
+dictate._recording.clear()
+dictate._flush_dot()
+check("запись кончилась — точка дописана",
+      dictate._PENDING_DOT is None and pasted == ["."], f"{pasted}")
+
+# речь возобновилась: ждём текст следующего куска, а не решаем по паузе
+pasted.clear()
+dictate._user_typed = False
+meta12d = {"last_loud": clock.t - 3.0, "resumed": clock.t - 2.0}
+dictate._PENDING_DOT = {"meta": meta12d, "text": "Подумал", "model_dot": False}
+dictate._recording.set()
+dictate._flush_dot()
+check("речь возобновилась — ждём следующий кусок",
+      dictate._PENDING_DOT is not None and pasted == [], f"{pasted}")
+
+# пришедшее продолжение решает вопрос даже при длинной паузе
+meta12e = {"last_loud": clock.t - 3.0, "resumed": clock.t - 2.0}
+dictate._PENDING_DOT = {"meta": meta12e, "text": "Подумал", "model_dot": False}
+dictate._JOIN_NEXT = False
+dictate._flush_dot("Наверное, он опоздает")
+check("длинная пауза + продолжение -> запятая",
+      dictate._PENDING_DOT is None and dictate._JOIN_NEXT is True)
+
+dictate._recording.clear()
+dictate._PENDING_DOT = None
+dictate._JOIN_NEXT = False
+dictate._need_capital = True
+dictate._need_space = False
+dictate._user_typed = False
 
 print()
 print("ПРОВАЛЕНО:" if fails else "ВСЁ ОК", fails)

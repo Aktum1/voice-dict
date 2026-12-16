@@ -3,3 +3,5 @@ dictate.log*
 *.wav
 __pycache__/
 *.pyc
+build/
+dist/
