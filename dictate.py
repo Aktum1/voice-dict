@@ -58,6 +58,7 @@ import ctypes
 import os
 import pathlib
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -145,6 +146,7 @@ _CONT_START = {
     "кстати", "вообще-то", "собственно", "конечно", "типа", "скажем",
     "словом", "разумеется", "действительно", "именно", "просто",
     "естественно", "похоже", "по-моему", "по-твоему", "общем", "итоге",
+    "видимо", "очевидно", "впрочем", "например", "наоборот", "допустим",
     # оценка количества
     "примерно", "около", "где-то", "почти", "ровно", "всего", "порядка",
     "минимум", "максимум", "суммарно", "ориентировочно", "чуть", "едва",
@@ -1137,6 +1139,32 @@ def _gigaam_one(model, audio: np.ndarray) -> str:
             try: os.remove(path)
             except OSError: pass
 
+_CAPS_AFTER_SEP = re.compile(r'([.,;:])(\s+)([А-ЯЁ][а-яё]+|[A-Z][a-z]+)')
+
+def _fix_pause_caps(text: str) -> str:
+    """Убирает заглавную букву, появившуюся из-за паузы.
+
+    GigaAM иногда на паузе ставит точку (или запятую) и начинает следующее
+    слово с заглавной, хотя фраза продолжается: «Потратил. Наверное, часов
+    пять». Если слово после знака — типичное продолжение фразы («наверное»,
+    «примерно», «часов», «потому» и т. п.), точку заменяем на запятую, а
+    букву на строчную. Настоящие начала новых предложений и имена не трогаем:
+    в списке продолжений только слова, с которых новое предложение не
+    начинается.
+    """
+    if not text:
+        return text
+
+    def fix(match):
+        sep, space, word = match.group(1), match.group(2), match.group(3)
+        if sep == ':' or word.lower() not in _CONT_START:
+            return match.group(0)
+        if not word[1:].islower():
+            return match.group(0)
+        return ',' + space + word[0].lower() + word[1:]
+
+    return _CAPS_AFTER_SEP.sub(fix, text)
+
 def transcribe_gigaam(model, audio: np.ndarray, lang: str | None) -> str:
     # Выравниваем громкость ДО разрезания на длинные куски: иначе шёпот
     # (тихий почти везде) считался тишиной, и разрез попадал посреди слова.
@@ -1600,6 +1628,7 @@ def main() -> int:
             try:
                 t0 = time.monotonic()
                 text = do_transcribe(seg, args.lang)
+                text = _fix_pause_caps(text)
                 dt = time.monotonic() - t0
                 # Знак в конце откладываем, когда по нему ещё можно ошибиться:
                 # точка модели могла родиться на паузе ВНУТРИ фразы. Текст
