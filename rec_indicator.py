@@ -71,6 +71,59 @@ def _keep_out_of_the_way(root):
         return False
 
 
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint32), ("rcMonitor", _RECT),
+                ("rcWork", _RECT), ("dwFlags", ctypes.c_uint32)]
+
+
+def _cursor_monitor_work_area():
+    """Рабочая область монитора, на котором сейчас курсор.
+
+    На нескольких экранах плашку нужно показывать там, где человек работает,
+    а не на основном мониторе. Координаты — физические пиксели (до этого
+    включаем DPI-awareness, иначе на масштабировании 125% окно уедет).
+    """
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
+        user32.MonitorFromPoint.argtypes = [_POINT, ctypes.c_uint32]
+        user32.MonitorFromPoint.restype = ctypes.c_void_p
+        user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MONITORINFO)]
+        user32.GetMonitorInfoW.restype = ctypes.c_int
+        point = _POINT()
+        if not user32.GetCursorPos(ctypes.byref(point)):
+            return None
+        hmon = user32.MonitorFromPoint(point, 2)   # MONITOR_DEFAULTTONEAREST
+        if not hmon:
+            return None
+        info = _MONITORINFO()
+        info.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            return None
+        return info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom
+    except Exception:
+        return None
+
+
+def _enable_dpi_awareness():
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
 def _stop_file_from_args():
     args = sys.argv[1:]
     for i, a in enumerate(args):
@@ -81,6 +134,7 @@ def _stop_file_from_args():
 
 def main():
     stop_file = _stop_file_from_args()
+    _enable_dpi_awareness()
     root = tk.Tk()
     root.withdraw()
     root.overrideredirect(True)
@@ -92,8 +146,15 @@ def main():
     except tk.TclError:
         pass
 
-    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-    root.geometry(f"{W}x{H}+{(sw - W) // 2}+{sh - H - 72}")
+    area = _cursor_monitor_work_area()
+    if area:
+        left, top, right, bottom = area
+        x = left + max(0, (right - left - W) // 2)
+        y = bottom - H - 40
+    else:
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        x, y = (sw - W) // 2, sh - H - 72
+    root.geometry(f"{W}x{H}+{x}+{y}")
 
     canvas = tk.Canvas(root, width=W, height=H, bg=TRANS, highlightthickness=0)
     canvas.pack()
