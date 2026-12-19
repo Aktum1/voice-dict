@@ -267,16 +267,16 @@ def _fake_send(n, arr, size):
 _ct.windll.user32.SendInput = _fake_send
 try:
     _calls.clear()
-    REAL_PASTE_UNICODE("abcdefgh")      # 8 символов -> ровно одна партия
+    REAL_PASTE_UNICODE("abcdefgh")      # короткий текст -> один вызов SendInput
     eight = list(_calls)
     _calls.clear()
-    REAL_PASTE_UNICODE("a" * 20)        # 20 символов -> 8 + 8 + 4
+    REAL_PASTE_UNICODE("a" * 20)        # 20 символов тоже одним вызовом
     twenty = list(_calls)
 finally:
     _ct.windll.user32.SendInput = _saved_send
 
 check("8 символов = один вызов SendInput", eight == [16], f"{eight}")
-check("20 символов = партии 8/8/4", twenty == [16, 16, 8], f"{twenty}")
+check("20 символов = один вызов SendInput", twenty == [40], f"{twenty}")
 check("событий столько, сколько нужно", sum(twenty) == 40, f"{sum(twenty)}")
 
 # ---------- 10. отложенная точка: текст сразу, точка следом ----------
