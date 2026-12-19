@@ -53,6 +53,7 @@ Enter запись не останавливает — клавиша работ
 """
 import argparse
 import ctypes
+import math
 import os
 import pathlib
 import queue
@@ -90,6 +91,12 @@ NOISE_RMS_FACTOR = 2.0      # во сколько раз речь должна �
 TRIM_THRESHOLD = 12
 TRIM_PAD_HEAD_SEC = 0.25
 TRIM_PAD_TAIL_SEC = 0.45
+
+# GigaAM VAD: отдельная крошечная модель (vad.ckpt, ~5.4 МБ). Загружается в
+# фоне при старте и используется, чтобы: подтверждать автостоп по тишине
+# (шум/вентилятор не считаются речью) и точно резать длинные записи по речи.
+# Если модель не загрузилась, всё работает по прежнему порогу громкости.
+VAD_MODEL = None
 MIN_DURATION_SEC = 0.15
 
 # стриминг: как режем речь на куски
@@ -938,6 +945,7 @@ def record(sid: int, duration: float | None = None, on_segment=None) -> np.ndarr
         beep(880, 80)
         blocks: list[np.ndarray] = []
         pending: list[np.ndarray] = []
+        recent = deque(maxlen=max(1, int(3.0 / BLOCK_SEC)))  # последние ~3 с для VAD
         pending_sec = 0.0
         speech_sec = 0.0     # сколько в куске громкой речи (не тишины)
         heard_speech = False
@@ -974,6 +982,7 @@ def record(sid: int, duration: float | None = None, on_segment=None) -> np.ndarr
                     ).astype(np.int16)
                 bpeak = int(np.abs(data).max())
                 peak = max(peak, bpeak)
+                recent.append(data)
                 brms = float(np.sqrt(np.mean(
                     np.square(data.astype(np.float32)))))
                 # Фон подстраивается сам: тихие блоки быстро опускают оценку,
@@ -1039,8 +1048,18 @@ def record(sid: int, duration: float | None = None, on_segment=None) -> np.ndarr
                             heard_speech, speech_sec = False, 0.0
 
                 if now - last_loud > SILENCE_TIMEOUT_SEC:
-                    print(f">> тишина {SILENCE_TIMEOUT_SEC:g} с — автоостановка", flush=True)
-                    break
+                    # Перед автостопом спрашиваем GigaAM VAD: вентилятор, музыка
+                    # или фон не должны считаться речью, а тихий шёпот — не
+                    # должен давать ложный автостоп. Без VAD — старый порог.
+                    verdict = None
+                    if recent:
+                        verdict = _vad_has_speech(np.concatenate(recent).reshape(-1))
+                    if verdict is True:
+                        print(">> VAD: речь ещё слышна — продолжаю запись", flush=True)
+                        last_loud = time.monotonic()
+                    else:
+                        print(f">> тишина {SILENCE_TIMEOUT_SEC:g} с — автоостановка", flush=True)
+                        break
                 if duration is not None and now - t0 >= duration:
                     break
                 if now - t0 > MAX_DURATION_SEC:
@@ -1216,14 +1235,126 @@ def _fix_pause_caps(text: str) -> str:
 
     return _CAPS_AFTER_SEP.sub(fix, text)
 
+def _load_vad_model() -> None:
+    """Фоновая загрузка GigaAM VAD при старте (не задерживает запуск)."""
+    global VAD_MODEL
+    try:
+        import gigaam
+        model = gigaam.load_model("vad")
+        VAD_MODEL = model
+        print(">> VAD GigaAM: готов", flush=True)
+    except Exception as e:
+        VAD_MODEL = None
+        print(f">> VAD GigaAM не загрузился ({e}) — работаем по порогу громкости",
+              flush=True)
+
+def _vad_has_speech(audio: np.ndarray) -> bool | None:
+    """Есть ли речь по мнению GigaAM VAD. None — модель недоступна/ошибка."""
+    vad = VAD_MODEL
+    if vad is None or audio is None or len(audio) < SAMPLE_RATE // 25:
+        return None if vad is None else False
+    try:
+        import torch
+        wav = torch.from_numpy(
+            np.ascontiguousarray(audio, dtype=np.float32) / 32768.0
+        )
+        with torch.inference_mode():
+            probs = vad.speech_probs(wav, batch_size=8).numpy()
+        if probs.size == 0:
+            return False
+        step = max(0.01, float(getattr(vad, "step_sec", 0.04) or 0.04))
+        need = max(1, int(round(0.12 / step)))
+        return int((probs >= 0.5).sum()) >= need
+    except Exception as e:
+        print(f">> VAD: ошибка проверки ({e}) — порог громкости", flush=True)
+        return None
+
+def _split_vad_span(start: float, end: float, probs: np.ndarray,
+                    step: float, max_sec: float) -> list[tuple[float, float]]:
+    """Длинный речевой интервал режем по кадрам с минимальной вероятностью речи."""
+    parts: list[tuple[float, float]] = []
+    a = start
+    while end - a > max_sec:
+        lo = a + max(0.5, max_sec * 0.5)
+        hi = a + max_sec
+        i0 = max(0, int(lo / step))
+        i1 = min(len(probs), int(hi / step))
+        if i1 > i0:
+            idx = i0 + int(np.argmin(probs[i0:i1]))
+            cut = float(idx) * step
+        else:
+            cut = a + max_sec
+        if cut <= a + 0.2:
+            cut = a + max_sec
+        parts.append((a, cut))
+        a = cut
+    parts.append((a, end))
+    return parts
+
+def _vad_split(audio: np.ndarray, max_sec: float = 20.0,
+               pad: float = 0.2, merge_gap: float = 0.7):
+    """Режет аудио на речевые куски по GigaAM VAD.
+
+    None — VAD недоступна/ошибка (тогда работает split_on_silence), [] — речи нет.
+    """
+    vad = VAD_MODEL
+    if vad is None:
+        return None
+    if len(audio) < SAMPLE_RATE // 25:
+        return []
+    try:
+        import torch
+        if not hasattr(vad, "speech_probs"):
+            return None
+        from gigaam.vad_utils import speech_timestamps
+        wav = torch.from_numpy(
+            np.ascontiguousarray(audio, dtype=np.float32) / 32768.0
+        )
+        with torch.inference_mode():
+            probs = vad.speech_probs(wav, batch_size=32).numpy()
+        if probs.size == 0:
+            return []
+        step = max(0.01, float(getattr(vad, "step_sec", 0.04) or 0.04))
+        duration = len(audio) / SAMPLE_RATE
+        spans = speech_timestamps(
+            probs, step, duration,
+            threshold=0.5, neg_threshold=0.35,
+            min_speech_duration=0.1, min_silence_duration=0.3,
+        )
+        if not spans:
+            return []
+        padded = [(max(0.0, s - pad), min(duration, e + pad)) for s, e in spans]
+        merged: list[tuple[float, float]] = []
+        for s, e in padded:
+            if merged and s - merged[-1][1] <= merge_gap:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
+        chunks: list[np.ndarray] = []
+        min_samples = int(MIN_DURATION_SEC * SAMPLE_RATE)
+        for s, e in merged:
+            for a, b in _split_vad_span(s, e, probs, step, max_sec):
+                i0 = max(0, int(round(a * SAMPLE_RATE)))
+                i1 = min(len(audio), int(round(b * SAMPLE_RATE)))
+                if i1 - i0 >= min_samples:
+                    chunks.append(audio[i0:i1])
+        return chunks
+    except Exception as e:
+        print(f">> VAD: ошибка разбиения ({e}) — запасной порог", flush=True)
+        return None
+
 def transcribe_gigaam(model, audio: np.ndarray, lang: str | None) -> str:
     # Выравниваем громкость ДО разрезания на длинные куски: иначе шёпот
     # (тихий почти везде) считался тишиной, и разрез попадал посреди слова.
     audio = _normalize_audio(audio)
+    # VAD GigaAM сам обрезает края и режет длинное аудио по речи/паузам;
+    # если VAD недоступна — прежний амплитудный порог.
+    vad_chunks = _vad_split(audio)
+    chunks = vad_chunks if vad_chunks is not None else split_on_silence(audio)
     return " ".join(
         t for t in (
             _gigaam_one(model, _normalize_audio(c))
-            for c in split_on_silence(audio)
+            for c in chunks
         ) if t
     )
 
@@ -1448,6 +1579,10 @@ def main() -> int:
         # Плашку запускаем заранее, скрытой: к первому нажатию правого Ctrl
         # она уже готова и появляется мгновенно, без запуска нового процесса.
         _ensure_indicator_process()
+    # VAD грузим в фоне параллельно основной модели: на общий старт это
+    # почти не влияет, а без неё всё работает по порогу громкости.
+    if args.engine == "gigaam":
+        threading.Thread(target=_load_vad_model, daemon=True).start()
 
     # загрузка движка
     threads = max(0, args.threads)
