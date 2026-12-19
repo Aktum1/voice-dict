@@ -770,6 +770,7 @@ def _warn_no_target() -> int:
 # управляем файлом: hidden / record / process.
 _indicator_proc = None
 _indicator_stop_file = None
+_indicator_paste_file = None
 _indicator_state_file = None
 _indicator_session = None
 _indicator_lock = threading.Lock()
@@ -790,7 +791,7 @@ def _write_indicator_state(value: str) -> None:
 
 def _ensure_indicator_process() -> None:
     """Запустить процесс плашки скрытым, если он ещё не работает."""
-    global _indicator_proc, _indicator_stop_file, _indicator_state_file
+    global _indicator_proc, _indicator_stop_file, _indicator_paste_file, _indicator_state_file
     script = pathlib.Path(__file__).with_name("rec_indicator.py")
     if not script.exists():
         return
@@ -802,11 +803,16 @@ def _ensure_indicator_process() -> None:
                 _indicator_stop_file = os.path.join(
                     tempfile.gettempdir(), f"vd_indicator_stop_{os.getpid()}.flag"
                 )
+            if not _indicator_paste_file:
+                _indicator_paste_file = os.path.join(
+                    tempfile.gettempdir(), f"vd_indicator_paste_{os.getpid()}.flag"
+                )
             if not _indicator_state_file:
                 _indicator_state_file = os.path.join(
                     tempfile.gettempdir(), f"vd_indicator_state_{os.getpid()}.txt"
                 )
-            for path in (_indicator_stop_file, _indicator_state_file):
+            for path in (_indicator_stop_file, _indicator_paste_file,
+                         _indicator_state_file):
                 try:
                     os.remove(path)
                 except OSError:
@@ -819,6 +825,7 @@ def _ensure_indicator_process() -> None:
             _indicator_proc = subprocess.Popen(
                 [sys.executable, str(script),
                  "--stop-file", _indicator_stop_file,
+                 "--paste-file", _indicator_paste_file,
                  "--state-file", _indicator_state_file,
                  "--parent-pid", str(os.getpid())],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -830,16 +837,18 @@ def _ensure_indicator_process() -> None:
             print(">> индикатор записи не запустился:", e, flush=True)
 
 def _show_indicator(sid: int = 0) -> None:
-    global _indicator_session, _indicator_stop_file
+    global _indicator_session, _indicator_stop_file, _indicator_paste_file
     _ensure_indicator_process()
     with _indicator_lock:
         _indicator_session = sid
         stop_file = _indicator_stop_file
-    if stop_file:
-        try:
-            os.remove(stop_file)        # старый крестик не должен стопать новую запись
-        except OSError:
-            pass
+        paste_file = _indicator_paste_file
+    for path in (stop_file, paste_file):
+        if path:
+            try:
+                os.remove(path)        # старые сигналы не относятся к новой записи
+            except OSError:
+                pass
     _write_indicator_state("record")
     print(">> индикатор записи: показан", flush=True)
 
@@ -852,7 +861,7 @@ def _hide_indicator() -> None:
 
 def _stop_indicator_process() -> None:
     """Остановить фоновый процесс плашки (при выходе или перезапуске)."""
-    global _indicator_proc, _indicator_stop_file, _indicator_state_file, _indicator_session
+    global _indicator_proc, _indicator_stop_file, _indicator_paste_file, _indicator_state_file, _indicator_session
     _write_indicator_state("hidden")
     with _indicator_lock:
         if _indicator_proc is not None:
@@ -861,13 +870,15 @@ def _stop_indicator_process() -> None:
             except Exception:
                 pass
             _indicator_proc = None
-        for path in (_indicator_stop_file, _indicator_state_file):
+        for path in (_indicator_stop_file, _indicator_paste_file,
+                     _indicator_state_file):
             if path:
                 try:
                     os.remove(path)
                 except OSError:
                     pass
         _indicator_stop_file = None
+        _indicator_paste_file = None
         _indicator_state_file = None
         _indicator_session = None
 
@@ -1978,7 +1989,7 @@ def main() -> int:
                     # курсор в поле ввода — тогда вставим текст автоматически.
                     if current == text[1]:
                         _write_indicator_state("unsent")
-                        threading.Thread(target=_retry_unsent,
+                        threading.Thread(target=_watch_unsent,
                                          args=(text[1],), daemon=True).start()
                     continue
                 # Небольшая пауза: SendInput только поставил символы в очередь
@@ -2094,80 +2105,69 @@ def main() -> int:
         threading.Thread(target=_watch_indicator, args=(_session, stop), daemon=True).start()
         threading.Thread(target=_worker, args=(_session,), daemon=True).start()
 
-    def _wait_for_target(token):
-        """Ждём, пока пользователь поставит курсор в поле ввода, и начинаем запись."""
-        deadline = time.monotonic() + 20.0
-        while time.monotonic() < deadline:
-            if _recording.is_set() or _warn_token != token:
-                return
-            with _indicator_lock:
-                stop_file = _indicator_stop_file
-            if stop_file and os.path.exists(stop_file):
-                try:
-                    os.remove(stop_file)
-                except OSError:
-                    pass
-                _write_indicator_state("hidden")
-                return
-            target = _foreground_hwnd()
-            if _has_insert_target(target):
-                _begin_recording(target)
-                return
-            time.sleep(0.12)
-        if _warn_token == token and not _recording.is_set():
-            _write_indicator_state("hidden")
-
-    def _retry_unsent(sid):
-        """Текст не вставился: ждём поле ввода и вставляем сами."""
+    def _insert_unsent(target=None):
+        """Вставить последний невставленный текст в активное поле ввода."""
         global _unsent_flag, _unsent_text
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            if _session != sid or _recording.is_set() or not _unsent_flag:
-                return
+        text = _unsent_text
+        if not text:
+            _unsent_flag = False
+            return True
+        if target is None:
+            target = _foreground_hwnd()
+        if not _has_insert_target(target):
+            return False
+        _refocus(target)
+        try:
+            paste_text(text)
+        except Exception:
+            traceback.print_exc()
+            return False
+        _unsent_flag = False
+        _unsent_text = ""
+        time.sleep(0.3)
+        _hide_indicator()
+        print(">> последний распознанный текст вставлен", flush=True)
+        return True
+
+    def _watch_unsent(sid):
+        """Текст не вставлен: ждём значка «вставить» на плашке или крестика."""
+        global _unsent_flag
+        while _session == sid and _unsent_flag and not _recording.is_set():
             with _indicator_lock:
                 stop_file = _indicator_stop_file
+                paste_file = _indicator_paste_file
             if stop_file and os.path.exists(stop_file):
                 try:
                     os.remove(stop_file)
                 except OSError:
                     pass
+                _unsent_flag = False
                 _hide_indicator()
                 return
-            target = _foreground_hwnd()
-            if _has_insert_target(target):
-                text = _unsent_text
-                if not text:
-                    return
-                _refocus(target)
+            if paste_file and os.path.exists(paste_file):
                 try:
-                    paste_text(text)
-                    _unsent_flag = False
-                    _unsent_text = ""
-                    time.sleep(0.3)
-                    _hide_indicator()
-                    print(">> текст вставлен после установки курсора", flush=True)
-                except Exception:
-                    print(">> повторная вставка не удалась:", flush=True)
-                    traceback.print_exc()
-                return
-            time.sleep(0.15)
+                    os.remove(paste_file)
+                except OSError:
+                    pass
+                if not _insert_unsent():
+                    print(">> некуда вставить: поставьте курсор в поле ввода",
+                          flush=True)
+                    _write_indicator_state("unsent")
+            time.sleep(0.12)
 
     def start():
-        global _warn_token
         if _recording.is_set():
             return
-        target = _foreground_hwnd()
-        if not _has_insert_target(target):
-            # Не начинаем запись в никуда: сразу подсказываем поставить
-            # курсор в поле ввода; как только он там окажется — запись
-            # начнётся сама, без повторного нажатия Ctrl.
-            token = _warn_no_target()
-            print(">> курсор не в поле ввода — поставьте курсор, запись начнётся сама",
-                  flush=True)
-            beep(540, 90)
-            threading.Thread(target=_wait_for_target, args=(token,), daemon=True).start()
+        # Плашка с точками (текст не вставлен): правый Ctrl = вставить
+        # последний распознанный текст, а не начинать новую запись.
+        if _unsent_flag and _unsent_text:
+            if not _insert_unsent():
+                print(">> поставьте курсор в поле ввода и нажмите правый Ctrl "
+                      "(или значок на плашке)", flush=True)
+                beep(540, 90)
+                _write_indicator_state("unsent")
             return
-        _begin_recording(target)
+        _begin_recording(_foreground_hwnd())
 
     def _watch_indicator(sid, stop_fn):
         """Если плашку закрыли крестиком — останавливаем и запись."""
@@ -2193,6 +2193,7 @@ def main() -> int:
             print(">> запись окончена, дописываю остаток...", flush=True)
 
     def _worker(sid):
+        global _target_hwnd
         print("[dbg] worker: start", flush=True)
         sent = [0]
 
@@ -2203,9 +2204,11 @@ def main() -> int:
         try:
             audio = record(sid, on_segment=on_segment if live else None)
         finally:
-            # запись кончилась (стоп, тишина или лимит) — плашка переходит
-            # в режим «распознаю» и останется до конца вставки текста.
+            # Момент окончания записи: запоминаем окно, активное именно сейчас
+            # (пользователь мог переключаться между окнами во время диктовки),
+            # и переводим плашку в режим «распознаю».
             if _session == sid:
+                _target_hwnd = _foreground_hwnd()
                 _write_indicator_state("process")
         if audio is not None:
             _QUEUE.put((audio, None))   # без стриминга: кусок один, целиком

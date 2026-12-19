@@ -188,6 +188,7 @@ def _read_state(path):
 
 def main():
     stop_file = _arg_value("--stop-file")
+    paste_file = _arg_value("--paste-file")
     state_file = _arg_value("--state-file")
     parent_pid = _arg_value("--parent-pid")
     _enable_dpi_awareness()
@@ -227,6 +228,16 @@ def main():
                                   anchor="center", fill="#ffffff",
                                   font=("Segoe UI", 8, "bold"),
                                   state="hidden")
+    # Пиктограмма «вставить последний распознанный текст» (слева, режим unsent)
+    paste_items = [
+        canvas.create_line(21, 10, 21, 23, fill=LABEL, width=2,
+                           capstyle="round", tags=("paste",), state="hidden"),
+        canvas.create_line(15, 19, 21, 25, 27, 19, fill=LABEL, width=2,
+                           capstyle="round", joinstyle="round",
+                           tags=("paste",), state="hidden"),
+        canvas.create_line(14, 30, 28, 30, fill=LABEL, width=2,
+                           capstyle="round", tags=("paste",), state="hidden"),
+    ]
     close_btn = canvas.create_text(
         W - 16, H / 2 - 1, text="×", anchor="center",
         fill=LABEL, font=("Segoe UI", 12, "bold"), tags=("close",),
@@ -253,9 +264,23 @@ def main():
         state["dismissed"] = True
         hide_self()
 
+    def on_paste(_event):
+        # Просим dictate.py вставить последний распознанный текст.
+        if paste_file:
+            try:
+                with open(paste_file, "w", encoding="utf-8") as f:
+                    f.write("paste")
+            except Exception:
+                pass
+
     canvas.tag_bind("close", "<Button-1>", on_close)
-    canvas.tag_bind("close", "<Enter>",
-                    lambda _e: canvas.itemconfigure(close_btn, fill=HOVER))
+    canvas.tag_bind("paste", "<Button-1>", on_paste)
+    for item in paste_items:
+        canvas.tag_bind(item, "<Enter>",
+                        lambda _e, it=item: canvas.itemconfigure(it, fill=HOVER))
+        canvas.tag_bind(item, "<Leave>",
+                        lambda _e, it=item: canvas.itemconfigure(it, fill=LABEL))
+    canvas.tag_bind("close", "<Button-1>", on_close)
     canvas.tag_bind("close", "<Leave>",
                     lambda _e: canvas.itemconfigure(close_btn, fill=LABEL))
 
@@ -270,15 +295,30 @@ def main():
             for dot in dots:
                 canvas.itemconfigure(dot, state="normal")
             canvas.itemconfigure(warn_msg, state="hidden")
+            for item in paste_items:
+                canvas.itemconfigure(item, state="hidden")
             sec = int(time.monotonic() - state["started"])
             canvas.itemconfigure(timer, state="normal",
                                  text=f"{sec // 60}:{sec % 60:02d}")
+        elif new_mode == "unsent":
+            # текст не вставлен: точки и слева значок «вставить текст»
+            canvas.itemconfigure(pill, fill=BG, outline=BORDER)
+            for seg in segs:
+                canvas.itemconfigure(seg, state="hidden")
+            for dot in dots:
+                canvas.itemconfigure(dot, state="normal")
+            canvas.itemconfigure(warn_msg, state="hidden")
+            canvas.itemconfigure(timer, state="hidden")
+            for item in paste_items:
+                canvas.itemconfigure(item, state="normal")
         elif new_mode == "warn":
             canvas.itemconfigure(pill, fill=BG_WARN, outline=BORDER_WARN)
             for seg in segs:
                 canvas.itemconfigure(seg, state="hidden")
             for dot in dots:
                 canvas.itemconfigure(dot, state="hidden")
+            for item in paste_items:
+                canvas.itemconfigure(item, state="hidden")
             canvas.itemconfigure(timer, state="hidden")
             canvas.itemconfigure(warn_msg, state="normal")
         else:
@@ -287,6 +327,8 @@ def main():
                 canvas.itemconfigure(seg, state="normal")
             for dot in dots:
                 canvas.itemconfigure(dot, state="hidden")
+            for item in paste_items:
+                canvas.itemconfigure(item, state="hidden")
             canvas.itemconfigure(warn_msg, state="hidden")
             canvas.itemconfigure(timer, state="normal", text="0:00")
 
@@ -350,10 +392,9 @@ def main():
                     if state["visible"]:
                         apply_mode("process")
                 elif incoming == "unsent":
-                    # некуда вставлять: точки крутятся, пока пользователь не
-                    # закроет плашку крестиком или не начнёт новую запись
+                    # некуда вставлять: точки и значок «вставить» слева
                     if state["visible"]:
-                        apply_mode("process")
+                        apply_mode("unsent")
                 elif incoming == "hidden":
                     if state["visible"]:
                         hide_self()
@@ -362,7 +403,7 @@ def main():
             return
 
         if state["visible"]:
-            if state["mode"] == "process":
+            if state["mode"] in ("process", "unsent"):
                 for i, dot in enumerate(dots):
                     cx = WAVE_CENTER_X + (i - 1) * 18
                     dy = 4.6 * math.sin(dot_phase * 2.6 + i * 1.15)
