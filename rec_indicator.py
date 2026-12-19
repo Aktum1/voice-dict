@@ -228,15 +228,14 @@ def main():
                                   anchor="center", fill="#ffffff",
                                   font=("Segoe UI", 8, "bold"),
                                   state="hidden")
-    # Пиктограмма «вставить последний распознанный текст» (слева, видна всегда)
+    # Пиктограмма «вставить последний распознанный текст»: простая стрелка вниз,
+    # по размеру и толщине линии как крестик справа (видна всегда)
     paste_items = [
-        canvas.create_line(21, 10, 21, 23, fill=LABEL, width=2,
+        canvas.create_line(21, 14, 21, 26, fill=LABEL, width=2,
                            capstyle="round", tags=("paste",)),
-        canvas.create_line(15, 19, 21, 25, 27, 19, fill=LABEL, width=2,
+        canvas.create_line(16, 21, 21, 26, 26, 21, fill=LABEL, width=2,
                            capstyle="round", joinstyle="round",
                            tags=("paste",)),
-        canvas.create_line(14, 30, 28, 30, fill=LABEL, width=2,
-                           capstyle="round", tags=("paste",)),
     ]
     close_btn = canvas.create_text(
         W - 16, H / 2 - 1, text="×", anchor="center",
