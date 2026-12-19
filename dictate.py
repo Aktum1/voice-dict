@@ -603,10 +603,10 @@ def _refocus(hwnd: int) -> None:
         pass
 
 # ---------- Индикатор записи ----------
-# Пока идёт запись, поверх всех окон висит маленькая плашка с волной
-# (rec_indicator.py). Это отдельный процесс: tkinter живёт в своём потоке и
-# не мешает ни записи, ни распознаванию, а при падении индикатора диктант
-# продолжает работать.
+# Плашка (rec_indicator.py) — один постоянный процесс на всё время работы
+# диктанта: запускается скрытым при старте, а по нажатию правого Ctrl
+# показывается уже готовым, без задержки на запуск Python/Tk. Состоянием
+# управляем файлом: hidden / record / process.
 _indicator_proc = None
 _indicator_stop_file = None
 _indicator_state_file = None
@@ -614,73 +614,92 @@ _indicator_session = None
 _indicator_lock = threading.Lock()
 
 def _write_indicator_state(value: str) -> None:
-    """Сказать плашке, что сейчас: идёт запись или распознавание."""
+    """Сказать плашке, что сейчас: скрыта, идёт запись или распознавание."""
     with _indicator_lock:
         path = _indicator_state_file
     if not path:
         return
     try:
-        with open(path, "w", encoding="utf-8") as f:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             f.write(value)
+        os.replace(tmp, path)
     except OSError:
         pass
 
-def _show_indicator(sid: int = 0) -> None:
-    global _indicator_proc, _indicator_stop_file, _indicator_state_file, _indicator_session
+def _ensure_indicator_process() -> None:
+    """Запустить процесс плашки скрытым, если он ещё не работает."""
+    global _indicator_proc, _indicator_stop_file, _indicator_state_file
     script = pathlib.Path(__file__).with_name("rec_indicator.py")
     if not script.exists():
         return
     with _indicator_lock:
-        _indicator_session = sid
         if _indicator_proc is not None and _indicator_proc.poll() is None:
-            state_file = _indicator_state_file
-            if state_file:
-                try:
-                    with open(state_file, "w", encoding="utf-8") as f:
-                        f.write("record")
-                except OSError:
-                    pass
             return
         try:
-            stop_file = os.path.join(
-                tempfile.gettempdir(), f"vd_indicator_stop_{os.getpid()}.flag"
-            )
-            state_file = os.path.join(
-                tempfile.gettempdir(), f"vd_indicator_state_{os.getpid()}.txt"
-            )
-            for path in (stop_file, state_file):
+            if not _indicator_stop_file:
+                _indicator_stop_file = os.path.join(
+                    tempfile.gettempdir(), f"vd_indicator_stop_{os.getpid()}.flag"
+                )
+            if not _indicator_state_file:
+                _indicator_state_file = os.path.join(
+                    tempfile.gettempdir(), f"vd_indicator_state_{os.getpid()}.txt"
+                )
+            for path in (_indicator_stop_file, _indicator_state_file):
                 try:
                     os.remove(path)
                 except OSError:
                     pass
-            with open(state_file, "w", encoding="utf-8") as f:
-                f.write("record")
-            _indicator_stop_file = stop_file
-            _indicator_state_file = state_file
+            tmp = _indicator_state_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("hidden")
+            os.replace(tmp, _indicator_state_file)
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             _indicator_proc = subprocess.Popen(
-                [sys.executable, str(script), "--stop-file", stop_file,
-                 "--state-file", state_file],
+                [sys.executable, str(script),
+                 "--stop-file", _indicator_stop_file,
+                 "--state-file", _indicator_state_file,
+                 "--parent-pid", str(os.getpid())],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=flags,
             )
-            print(">> индикатор записи: показан", flush=True)
+            print(">> индикатор записи: готов (скрыт)", flush=True)
         except Exception as e:
             _indicator_proc = None
-            _indicator_state_file = None
             print(">> индикатор записи не запустился:", e, flush=True)
 
-def _hide_indicator() -> None:
-    global _indicator_proc, _indicator_stop_file, _indicator_state_file, _indicator_session
+def _show_indicator(sid: int = 0) -> None:
+    global _indicator_session, _indicator_stop_file
+    _ensure_indicator_process()
     with _indicator_lock:
-        if _indicator_proc is None:
-            return
+        _indicator_session = sid
+        stop_file = _indicator_stop_file
+    if stop_file:
         try:
-            _indicator_proc.terminate()
-        except Exception:
+            os.remove(stop_file)        # старый крестик не должен стопать новую запись
+        except OSError:
             pass
-        _indicator_proc = None
+    _write_indicator_state("record")
+    print(">> индикатор записи: показан", flush=True)
+
+def _hide_indicator() -> None:
+    """Спрятать плашку; процесс остаётся готовым к следующей записи."""
+    global _indicator_session
+    _write_indicator_state("hidden")
+    with _indicator_lock:
         _indicator_session = None
+
+def _stop_indicator_process() -> None:
+    """Остановить фоновый процесс плашки (при выходе или перезапуске)."""
+    global _indicator_proc, _indicator_stop_file, _indicator_state_file, _indicator_session
+    _write_indicator_state("hidden")
+    with _indicator_lock:
+        if _indicator_proc is not None:
+            try:
+                _indicator_proc.terminate()
+            except Exception:
+                pass
+            _indicator_proc = None
         for path in (_indicator_stop_file, _indicator_state_file):
             if path:
                 try:
@@ -689,6 +708,7 @@ def _hide_indicator() -> None:
                     pass
         _indicator_stop_file = None
         _indicator_state_file = None
+        _indicator_session = None
 
 # ---------- Запись ----------
 def _trim_audio(audio: np.ndarray) -> np.ndarray | None:
@@ -1425,6 +1445,9 @@ def main() -> int:
     # загрузки нажатия работать не будут
     if not args.file and not args.test:
         beep(440, 150)
+        # Плашку запускаем заранее, скрытой: к первому нажатию правого Ctrl
+        # она уже готова и появляется мгновенно, без запуска нового процесса.
+        _ensure_indicator_process()
 
     # загрузка движка
     threads = max(0, args.threads)
@@ -1697,18 +1720,14 @@ def main() -> int:
         """Если плашку закрыли крестиком — останавливаем и запись."""
         while _recording.is_set() and _session == sid:
             with _indicator_lock:
-                proc = _indicator_proc
                 stop_file = _indicator_stop_file
-            if proc is None:
-                return
-            if proc.poll() is not None:
-                if stop_file and os.path.exists(stop_file):
-                    try:
-                        os.remove(stop_file)
-                    except OSError:
-                        pass
-                    print(">> плашку закрыли крестиком — останавливаю запись", flush=True)
-                    stop_fn()
+            if stop_file and os.path.exists(stop_file):
+                try:
+                    os.remove(stop_file)
+                except OSError:
+                    pass
+                print(">> плашку закрыли крестиком — останавливаю запись", flush=True)
+                stop_fn()
                 return
             time.sleep(0.15)
 
@@ -1764,7 +1783,7 @@ def main() -> int:
             _hide_indicator()
             time.sleep(1)
     except KeyboardInterrupt:
-        _hide_indicator()
+        _stop_indicator_process()
         print("\n>> выходим", flush=True)
     return 0
 

@@ -1,26 +1,21 @@
 # -*- coding: utf-8 -*-
-"""Компактный индикатор записи.
+"""Компактный индикатор записи (постоянный процесс, скрыт между сессиями).
 
 Узкая синяя плашка по центру внизу того монитора, где сейчас курсор.
-Пока идёт запись — разноцветная бегущая волна и таймер; после остановки
-волна сменяется на пульсирующие точки и надпись «распознаю», пока текст
-не будет распознан и вставлен. Справа маленький крестик: закрыть плашку и
-остановить запись.
+Состоянием управляет dictate.py через файл (--state-file):
+  hidden  — окно скрыто (процесс уже запущен, показ мгновенный);
+  record  — идёт запись: разноцветная бегущая волна и таймер;
+  process — распознавание и вставка: пульсирующие точки и «распознаю».
 
-С состоянием плашки dictate.py общается через файл (--state-file):
-«record» — идёт запись, «process» — идёт распознавание и вставка.
-
-Окно не забирает фокус и не висит в Alt+Tab, но клики по крестику доходят.
-Если процесс индикатора почему-то не закрыли, он сам выйдет через
-MAX_SECONDS секунд.
+Крестик скрывает плашку и оставляет метку --stop-file, чтобы dictate.py
+остановил запись. Окно не забирает фокус и не висит в Alt+Tab.
+Процесс сам завершается, когда завершается родительский dictate.py.
 """
 import ctypes
 import math
 import sys
 import time
 import tkinter as tk
-
-MAX_SECONDS = 600
 
 W, H = 214, 40
 BG = "#1e63e9"
@@ -50,7 +45,6 @@ def _mix(c1, c2, t):
 
 
 def _palette_color(t):
-    """Цвет из круговой палитры по параметру t (0..1)."""
     t = t % 1.0
     n = len(PALETTE)
     pos = t * n
@@ -69,31 +63,6 @@ def _rounded(canvas, x1, y1, x2, y2, r, **kw):
     return canvas.create_polygon(pts, smooth=True, **kw)
 
 
-def _keep_out_of_the_way(root):
-    """Не забирать фокус и не показываться в Alt+Tab.
-
-    Клики при этом доходят: крестик закрытия должен работать. Окно не
-    активируется при клике (WS_EX_NOACTIVATE), так что курсор в приложении
-    не теряется.
-    """
-    try:
-        user32 = ctypes.windll.user32
-        hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
-        GWL_EXSTYLE = -20
-        WS_EX_LAYERED = 0x00080000
-        WS_EX_NOACTIVATE = 0x08000000
-        WS_EX_TOOLWINDOW = 0x00000080
-        ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        user32.SetWindowLongW(
-            hwnd, GWL_EXSTYLE,
-            (ex & ~0x00000020) | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-        )
-        user32.ShowWindow(hwnd, 4)      # SW_SHOWNOACTIVATE
-        return True
-    except Exception:
-        return False
-
-
 class _POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
@@ -109,7 +78,6 @@ class _MONITORINFO(ctypes.Structure):
 
 
 def _cursor_monitor_work_area():
-    """Рабочая область монитора, на котором сейчас курсор."""
     try:
         user32 = ctypes.windll.user32
         user32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
@@ -142,28 +110,83 @@ def _enable_dpi_awareness():
             pass
 
 
-def _arg_value(name):
+def _apply_styles(hwnd):
+    """Стили окна: не активируется, не в Alt+Tab, клики доходят."""
+    try:
+        user32 = ctypes.windll.user32
+        GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_NOACTIVATE = 0x08000000
+        WS_EX_TOOLWINDOW = 0x00000080
+        ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongW(
+            hwnd, GWL_EXSTYLE,
+            (ex & ~0x00000020) | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        )
+    except Exception:
+        pass
+
+
+def _show_no_activate(hwnd):
+    try:
+        ctypes.windll.user32.ShowWindow(hwnd, 4)   # SW_SHOWNOACTIVATE
+    except Exception:
+        pass
+
+
+def _hide_window(hwnd):
+    try:
+        ctypes.windll.user32.ShowWindow(hwnd, 0)   # SW_HIDE
+    except Exception:
+        pass
+
+
+def _parent_alive(pid):
+    if not pid:
+        return True
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.OpenProcess(0x1000, 0, int(pid))  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_uint32(0)
+        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        kernel32.CloseHandle(handle)
+        return bool(ok) and code.value == 259               # STILL_ACTIVE
+    except Exception:
+        return True
+
+
+def _arg_value(name, default=None):
     args = sys.argv[1:]
     for i, a in enumerate(args):
         if a == name and i + 1 < len(args):
             return args[i + 1]
-    return None
+    return default
 
 
 def _read_state(path):
+    """Состояние или None, если файл ещё не записан целиком."""
     if not path:
         return "record"
     try:
         with open(path, "r", encoding="utf-8") as f:
             value = f.read(32).strip()
-        return "process" if value == "process" else "record"
+        if value in ("hidden", "record", "process"):
+            return value
     except Exception:
-        return "record"
+        pass
+    return None
 
 
 def main():
     stop_file = _arg_value("--stop-file")
     state_file = _arg_value("--state-file")
+    parent_pid = _arg_value("--parent-pid")
     _enable_dpi_awareness()
     root = tk.Tk()
     root.withdraw()
@@ -175,58 +198,52 @@ def main():
         root.attributes("-transparentcolor", TRANS)
     except tk.TclError:
         pass
-
-    area = _cursor_monitor_work_area()
-    if area:
-        left, top, right, bottom = area
-        x = left + max(0, (right - left - W) // 2)
-        y = bottom - H - 40
-    else:
-        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        x, y = (sw - W) // 2, sh - H - 72
-    root.geometry(f"{W}x{H}+{x}+{y}")
+    root.update_idletasks()
+    hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
+    _apply_styles(hwnd)
 
     canvas = tk.Canvas(root, width=W, height=H, bg=TRANS, highlightthickness=0)
     canvas.pack()
-
     _rounded(canvas, 1, 1, W - 1, H - 1, H / 2 - 1,
              fill=BG, outline=BORDER, width=1)
 
-    # Волна: короткие разноцветные отрезки; цвет бежит по волне вместе с фазой.
     segs = []
     for _ in range(POINTS - 1):
         segs.append(canvas.create_line(0, 0, 0, 0, fill="#ffffff", width=2,
                                        capstyle="round"))
-
-    # Точки «распознаю»: видны вместо волны после остановки записи.
     dots = []
     for i, color in enumerate(DOT_COLORS):
         cx = 34 + i * 18
         dots.append(canvas.create_oval(cx - 3, WAVE_MID - 3, cx + 3, WAVE_MID + 3,
                                        fill=color, outline="",
                                        state="hidden"))
-
     timer = canvas.create_text(W - 44, H / 2, text="0:00", anchor="e",
                                fill=LABEL, font=("Segoe UI", 8))
-
     close_btn = canvas.create_text(
         W - 16, H / 2 - 1, text="×", anchor="center",
         fill=LABEL, font=("Segoe UI", 12, "bold"), tags=("close",),
     )
 
+    state = {
+        "visible": False, "dismissed": False,
+        "prev_file_state": "hidden", "mode": "record",
+        "started": time.monotonic(), "frame": 0,
+    }
+
+    def hide_self():
+        _hide_window(hwnd)
+        state["visible"] = False
+
     def on_close(_event):
-        # Оставляем метку: dictate.py увидит её и остановит запись, а не
-        # останется «висеть» без плашки.
+        # Скрываемся и оставляем метку для dictate.py: он остановит запись.
         if stop_file:
             try:
                 with open(stop_file, "w", encoding="utf-8") as f:
                     f.write("closed")
             except Exception:
                 pass
-        try:
-            root.destroy()
-        except Exception:
-            pass
+        state["dismissed"] = True
+        hide_self()
 
     canvas.tag_bind("close", "<Button-1>", on_close)
     canvas.tag_bind("close", "<Enter>",
@@ -234,12 +251,8 @@ def main():
     canvas.tag_bind("close", "<Leave>",
                     lambda _e: canvas.itemconfigure(close_btn, fill=LABEL))
 
-    phase = 0.0
-    state = {"mode": "record", "check": 0}
-    started = time.monotonic()
-
     def apply_mode(new_mode):
-        if new_mode == state["mode"]:
+        if state["mode"] == new_mode:
             return
         state["mode"] = new_mode
         if new_mode == "process":
@@ -247,59 +260,97 @@ def main():
                 canvas.itemconfigure(seg, state="hidden")
             for dot in dots:
                 canvas.itemconfigure(dot, state="normal")
-            canvas.itemconfigure(timer, text="распознаю")
+            canvas.itemconfigure(timer, state="hidden")
         else:
             for seg in segs:
                 canvas.itemconfigure(seg, state="normal")
             for dot in dots:
                 canvas.itemconfigure(dot, state="hidden")
-            canvas.itemconfigure(timer, text="0:00")
+            canvas.itemconfigure(timer, state="normal", text="0:00")
+
+    def move_to_cursor_monitor():
+        area = _cursor_monitor_work_area()
+        if area:
+            left, top, right, bottom = area
+            x = left + max(0, (right - left - W) // 2)
+            y = bottom - H - 40
+        else:
+            sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+            x, y = (sw - W) // 2, sh - H - 72
+        root.geometry(f"{W}x{H}+{x}+{y}")
+
+    def show_for_record():
+        apply_mode("record")
+        state["started"] = time.monotonic()
+        move_to_cursor_monitor()
+        root.update_idletasks()
+        _show_no_activate(hwnd)
+        state["visible"] = True
+
+    phase = 0.0
 
     def frame():
         nonlocal phase
-        phase += 0.095          # заметное, но плавное движение
-        if state["check"] <= 0:
-            apply_mode(_read_state(state_file))
-            state["check"] = 3
-        state["check"] -= 1
+        phase += 0.045          # медленная, спокойная волна
+        state["frame"] += 1
 
-        if state["mode"] == "process":
-            for i, dot in enumerate(dots):
-                cx = 34 + i * 18
-                dy = 3.2 * math.sin(phase * 2.1 + i * 1.25)
-                r = 2.6 + 1.0 * math.sin(phase * 2.6 + i * 1.25)
-                canvas.coords(dot, cx - r, WAVE_MID + dy - r,
-                              cx + r, WAVE_MID + dy + r)
-        else:
-            ys = []
-            for i in range(POINTS):
-                t = i / (POINTS - 1)
-                env = math.sin(math.pi * t) ** 0.7
-                ys.append(WAVE_MID + WAVE_AMP * env * math.sin(
-                    6.28318 * (t * 1.7) - phase * 2.1
-                ))
-            for i, seg in enumerate(segs):
-                x0 = WAVE_X0 + (WAVE_X1 - WAVE_X0) * i / (POINTS - 1)
-                x1 = WAVE_X0 + (WAVE_X1 - WAVE_X0) * (i + 1) / (POINTS - 1)
-                color = _palette_color(i / (POINTS - 2) + phase * 0.22)
-                canvas.coords(seg, x0, ys[i], x1, ys[i + 1])
-                canvas.itemconfigure(seg, fill=color)
+        if state["frame"] % 3 == 0:
+            incoming = _read_state(state_file)
+            if incoming is not None:
+                prev = state["prev_file_state"]
+                if incoming != prev:
+                    state["prev_file_state"] = incoming
+                    if incoming == "record":
+                        state["dismissed"] = False
+
+                if incoming == "record":
+                    if not state["dismissed"]:
+                        if not state["visible"]:
+                            show_for_record()
+                        elif state["mode"] != "record":
+                            apply_mode("record")
+                elif incoming == "process":
+                    if state["visible"]:
+                        apply_mode("process")
+                elif incoming == "hidden":
+                    if state["visible"]:
+                        hide_self()
+        if state["frame"] % 45 == 0 and not _parent_alive(parent_pid):
+            root.destroy()
+            return
+
+        if state["visible"]:
+            if state["mode"] == "process":
+                for i, dot in enumerate(dots):
+                    cx = 34 + i * 18
+                    dy = 3.2 * math.sin(phase * 2.6 + i * 1.25)
+                    r = 2.6 + 1.0 * math.sin(phase * 3.0 + i * 1.25)
+                    canvas.coords(dot, cx - r, WAVE_MID + dy - r,
+                                  cx + r, WAVE_MID + dy + r)
+            else:
+                ys = []
+                for i in range(POINTS):
+                    t = i / (POINTS - 1)
+                    env = math.sin(math.pi * t) ** 0.7
+                    ys.append(WAVE_MID + WAVE_AMP * env * math.sin(
+                        6.28318 * (t * 1.7) - phase * 2.1
+                    ))
+                for i, seg in enumerate(segs):
+                    x0 = WAVE_X0 + (WAVE_X1 - WAVE_X0) * i / (POINTS - 1)
+                    x1 = WAVE_X0 + (WAVE_X1 - WAVE_X0) * (i + 1) / (POINTS - 1)
+                    color = _palette_color(i / (POINTS - 2) + phase * 0.09)
+                    canvas.coords(seg, x0, ys[i], x1, ys[i + 1])
+                    canvas.itemconfigure(seg, fill=color)
         root.after(33, frame)
 
     def tick():
-        if state["mode"] != "process":
-            sec = int(time.monotonic() - started)
+        if state["visible"] and state["mode"] != "process":
+            sec = int(time.monotonic() - state["started"])
             canvas.itemconfigure(timer, text=f"{sec // 60}:{sec % 60:02d}")
         root.after(500, tick)
 
     frame()
     tick()
-    root.after(MAX_SECONDS * 1000, root.destroy)
-
-    root.update_idletasks()
-    if not _keep_out_of_the_way(root):
-        root.deiconify()
-
     root.mainloop()
 
 
