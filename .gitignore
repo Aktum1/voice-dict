@@ -2,6 +2,9 @@
 dictate.log*
 *.wav
 last_dictation.txt
+model_setting.txt
+update_available.txt
+.update-check
 __pycache__/
 *.pyc
 build/

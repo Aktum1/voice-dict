@@ -19,7 +19,9 @@ import tkinter as tk
 
 W, H = 214, 40
 BG = "#1e63e9"
+BG_WARN = "#d97706"
 BORDER = "#6ea8ff"
+BORDER_WARN = "#fbbf24"
 LABEL = "#e6efff"
 HOVER = "#ffffff"
 TRANS = "#010203"
@@ -177,7 +179,7 @@ def _read_state(path):
     try:
         with open(path, "r", encoding="utf-8") as f:
             value = f.read(32).strip()
-        if value in ("hidden", "record", "process", "unsent"):
+        if value in ("hidden", "record", "process", "unsent", "warn"):
             return value
     except Exception:
         pass
@@ -205,8 +207,8 @@ def main():
 
     canvas = tk.Canvas(root, width=W, height=H, bg=TRANS, highlightthickness=0)
     canvas.pack()
-    _rounded(canvas, 1, 1, W - 1, H - 1, H / 2 - 1,
-             fill=BG, outline=BORDER, width=1)
+    pill = _rounded(canvas, 1, 1, W - 1, H - 1, H / 2 - 1,
+                    fill=BG, outline=BORDER, width=1)
 
     segs = []
     for _ in range(POINTS - 1):
@@ -220,6 +222,11 @@ def main():
                                        state="hidden"))
     timer = canvas.create_text(W - 44, H / 2, text="0:00", anchor="e",
                                fill=LABEL, font=("Segoe UI", 8))
+    warn_msg = canvas.create_text((W - 22) // 2, H / 2 - 1,
+                                  text="Поставьте курсор в поле ввода",
+                                  anchor="center", fill="#ffffff",
+                                  font=("Segoe UI", 8, "bold"),
+                                  state="hidden")
     close_btn = canvas.create_text(
         W - 16, H / 2 - 1, text="×", anchor="center",
         fill=LABEL, font=("Segoe UI", 12, "bold"), tags=("close",),
@@ -257,20 +264,30 @@ def main():
             return
         state["mode"] = new_mode
         if new_mode == "process":
-            # волна уходит, вместо неё по центру бывшей волны пляшут точки;
-            # секунды замирают на моменте остановки записи
+            canvas.itemconfigure(pill, fill=BG, outline=BORDER)
             for seg in segs:
                 canvas.itemconfigure(seg, state="hidden")
             for dot in dots:
                 canvas.itemconfigure(dot, state="normal")
+            canvas.itemconfigure(warn_msg, state="hidden")
             sec = int(time.monotonic() - state["started"])
             canvas.itemconfigure(timer, state="normal",
                                  text=f"{sec // 60}:{sec % 60:02d}")
+        elif new_mode == "warn":
+            canvas.itemconfigure(pill, fill=BG_WARN, outline=BORDER_WARN)
+            for seg in segs:
+                canvas.itemconfigure(seg, state="hidden")
+            for dot in dots:
+                canvas.itemconfigure(dot, state="hidden")
+            canvas.itemconfigure(timer, state="hidden")
+            canvas.itemconfigure(warn_msg, state="normal")
         else:
+            canvas.itemconfigure(pill, fill=BG, outline=BORDER)
             for seg in segs:
                 canvas.itemconfigure(seg, state="normal")
             for dot in dots:
                 canvas.itemconfigure(dot, state="hidden")
+            canvas.itemconfigure(warn_msg, state="hidden")
             canvas.itemconfigure(timer, state="normal", text="0:00")
 
     def move_to_cursor_monitor():
@@ -292,6 +309,13 @@ def main():
         _show_no_activate(hwnd)
         state["visible"] = True
 
+    def show_for_warn():
+        apply_mode("warn")
+        move_to_cursor_monitor()
+        root.update_idletasks()
+        _show_no_activate(hwnd)
+        state["visible"] = True
+
     phase = 0.0
     dot_phase = 0.0
 
@@ -307,7 +331,7 @@ def main():
                 prev = state["prev_file_state"]
                 if incoming != prev:
                     state["prev_file_state"] = incoming
-                    if incoming == "record":
+                    if incoming in ("record", "warn"):
                         state["dismissed"] = False
 
                 if incoming == "record":
@@ -316,6 +340,12 @@ def main():
                             show_for_record()
                         elif state["mode"] != "record":
                             apply_mode("record")
+                elif incoming == "warn":
+                    if not state["dismissed"]:
+                        if not state["visible"]:
+                            show_for_warn()
+                        elif state["mode"] != "warn":
+                            apply_mode("warn")
                 elif incoming == "process":
                     if state["visible"]:
                         apply_mode("process")

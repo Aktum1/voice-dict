@@ -53,6 +53,7 @@ Enter запись не останавливает — клавиша работ
 """
 import argparse
 import ctypes
+import json
 import math
 import os
 import pathlib
@@ -66,6 +67,7 @@ import time
 import traceback
 import wave
 import winsound
+import urllib.request
 from collections import deque
 from ctypes import wintypes
 
@@ -667,9 +669,18 @@ def _refocus(hwnd: int) -> None:
         pass
 
 _unsent_flag = False      # в этом сеансе текст некуда было вставить
+_unsent_text = ""         # текст, который ещё не вставлен (ждам поле ввода)
 _session_text = ""        # весь распознанный текст текущего сеанса (для копии)
+_warn_token = 0           # чтобы ожидание курсора отменялось новой записью
 LAST_TEXT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "last_dictation.txt")
+MODEL_SETTING_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  "model_setting.txt")
+UPDATE_NOTICE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  "update_available.txt")
+UPDATE_STAMP_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), ".update-check"
+)
 
 def _write_last_text(text: str) -> None:
     """Копия последней расшифровки на диске — на случай, если вставка не удалась."""
@@ -678,6 +689,79 @@ def _write_last_text(text: str) -> None:
             f.write(text)
     except OSError as e:
         print(f">> не удалось сохранить last_dictation.txt: {e}", flush=True)
+
+def _read_model_setting():
+    try:
+        with open(MODEL_SETTING_PATH, "r", encoding="utf-8") as f:
+            name = f.read(80).strip()
+        if re.fullmatch(r"[A-Za-z0-9_]+", name or ""):
+            return name
+    except OSError:
+        pass
+    return None
+
+def _check_gigaam_update(current_model: str, force: bool = False) -> None:
+    """Фоновая проверка выхода новой версии GigaAM (не чаще раза в сутки).
+
+    Смотрит каталог моделей ai-sage на Hugging Face; при появлении GigaAM-v5+
+    пишет предупреждение в лог и update_available.txt, ничего не меняя сама.
+    """
+    try:
+        if not force and os.path.exists(UPDATE_STAMP_PATH):
+            if time.time() - os.path.getmtime(UPDATE_STAMP_PATH) < 24 * 3600:
+                return
+        req = urllib.request.Request(
+            "https://huggingface.co/api/models?author=ai-sage&search=GigaAM&limit=100",
+            headers={"User-Agent": "voice-dict-update-check"},
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        latest = 0
+        for item in data if isinstance(data, list) else []:
+            mid = str(item.get("id", ""))
+            match = re.fullmatch(r"ai-sage/GigaAM-v(\d+)", mid)
+            if match:
+                latest = max(latest, int(match.group(1)))
+        try:
+            with open(UPDATE_STAMP_PATH, "w", encoding="utf-8") as f:
+                f.write(str(int(time.time())))
+        except OSError:
+            pass
+        if not latest:
+            return
+        cur_match = re.search(r"v(\d+)", current_model or "")
+        cur = int(cur_match.group(1)) if cur_match else 4
+        if latest > cur:
+            msg = (f"Доступна новая версия GigaAM v{latest} "
+                   f"(установлена v{cur}). Обновить: python dictate.py "
+                   f"--update-gigaam, затем python dictate.py --set-model "
+                   f"v{latest}_rnnt")
+            try:
+                with open(UPDATE_NOTICE_PATH, "w", encoding="utf-8") as f:
+                    f.write(msg)
+            except OSError:
+                pass
+            print(">> " + msg, flush=True)
+        else:
+            try:
+                os.remove(UPDATE_NOTICE_PATH)
+            except OSError:
+                pass
+            if force:
+                print(f">> Установлена последняя GigaAM v{cur}; новее нет",
+                      flush=True)
+    except Exception as e:
+        if force:
+            print(f">> Проверка обновлений не удалась: {e}", flush=True)
+
+def _warn_no_target() -> int:
+    """Показать на плашке подсказку «поставьте курсор в поле ввода»."""
+    global _warn_token
+    _warn_token += 1
+    token = _warn_token
+    _ensure_indicator_process()
+    _write_indicator_state("warn")
+    return token
 
 # ---------- Индикатор записи ----------
 # Плашка (rec_indicator.py) — один постоянный процесс на всё время работы
@@ -1611,6 +1695,14 @@ def main() -> int:
     ap.add_argument("--test", action="store_true", help="записать один раз, расшифровать и вывести")
     ap.add_argument("--file", help="расшифровать готовый файл (wav) выбранным движком")
     ap.add_argument("--list-devices", action="store_true")
+    ap.add_argument("--check-updates", action="store_true",
+                    help="проверить, появилась ли новая версия GigaAM, и выйти")
+    ap.add_argument("--update-gigaam", action="store_true",
+                    help="обновить пакет gigaam из GitHub (после этого можно "
+                         "выбрать новую модель через --set-model)")
+    ap.add_argument("--set-model", default=None,
+                    help="скачать/проверить модель GigaAM (например v5_rnnt) "
+                         "и сделать её моделью по умолчанию")
     args = ap.parse_args()
     global SOUND_ENABLED
     SOUND_ENABLED = not args.mute
@@ -1628,6 +1720,46 @@ def main() -> int:
     INPUT_DEVICE = None if args.device < 0 else args.device
     SILENCE_THRESHOLD = max(1, args.silence_threshold)
     INPUT_GAIN = max(0.25, args.gain)
+
+    if args.update_gigaam:
+        print(">> обновляю пакет GigaAM из GitHub...", flush=True)
+        code = subprocess.run([
+            sys.executable, "-m", "pip", "install", "--upgrade",
+            "--disable-pip-version-check",
+            "git+https://github.com/salute-developers/GigaAM.git",
+        ]).returncode
+        if code == 0:
+            try:
+                os.remove(UPDATE_NOTICE_PATH)
+            except OSError:
+                pass
+            print(">> GigaAM обновлён. Теперь можно выбрать модель: "
+                  "python dictate.py --set-model v5_rnnt (или другую версию)",
+                  flush=True)
+        else:
+            print(f">> обновление не удалось, код {code}", flush=True)
+        return code
+
+    if args.check_updates:
+        cur_name = args.model if (args.model or "").startswith("v") else (
+            _read_model_setting() or "v4_rnnt"
+        )
+        _check_gigaam_update(cur_name, force=True)
+        return 0
+
+    if args.set_model:
+        name = args.set_model.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_]+", name):
+            print(f">> недопустимое имя модели: {name!r}", flush=True)
+            return 2
+        print(f">> загрузка/проверка модели GigaAM '{name}'...", flush=True)
+        import gigaam
+        gigaam.load_model(name)
+        with open(MODEL_SETTING_PATH, "w", encoding="utf-8") as f:
+            f.write(name)
+        print(f">> модель '{name}' сохранена в model_setting.txt; "
+              "она будет использоваться при следующем запуске", flush=True)
+        return 0
 
     if args.list_devices:
         for i, d in enumerate(sd.query_devices()):
@@ -1663,8 +1795,13 @@ def main() -> int:
         engine_model = WhisperModel(args.model, device="cpu", compute_type="int8", **kw)
         do_transcribe = lambda audio, lang: transcribe_whisper(engine_model, audio, lang)
     else:
-        name = args.model if args.model.startswith("v") else "v4_rnnt"
+        configured = _read_model_setting()
+        name = args.model if args.model.startswith("v") else (configured or "v4_rnnt")
         print(f">> загрузка GigaAM '{name}'...", flush=True)
+        # Раз в сутки в фоне проверяем, не вышла ли новая версия GigaAM
+        # (например v5): она не устанавливается сама, только пишем подсказку.
+        threading.Thread(target=_check_gigaam_update, args=(name,),
+                         daemon=True).start()
         if threads:
             import torch
             torch.set_num_threads(threads)
@@ -1820,7 +1957,7 @@ def main() -> int:
         следом, когда пауза дозреет (таймер 0.25 с) либо когда придёт
         следующий кусок. Поэтому текст появляется раньше, а точка догоняет.
         """
-        global _PENDING_DOT, _unsent_flag, _session_text
+        global _PENDING_DOT, _unsent_flag, _session_text, _unsent_text
         while True:
             try:
                 text = _PASTE_QUEUE.get(timeout=0.25)
@@ -1836,11 +1973,13 @@ def main() -> int:
                 with _indicator_lock:
                     current = _indicator_session
                 if _unsent_flag:
-                    # Вставлять было некуда: оставляем плашку с крутящимися
-                    # точками, пока пользователь не закроет её или не начнёт
-                    # новую запись. Текст уже сохранён в last_dictation.txt.
+                    # Вставлять было некуда: текст сохранён в last_dictation.txt,
+                    # плашка показывает точки. Ждём, пока пользователь поставит
+                    # курсор в поле ввода — тогда вставим текст автоматически.
                     if current == text[1]:
                         _write_indicator_state("unsent")
+                        threading.Thread(target=_retry_unsent,
+                                         args=(text[1],), daemon=True).start()
                     continue
                 # Небольшая пауза: SendInput только поставил символы в очередь
                 # ввода, приложение ещё дорисовывает текст — плашка должна
@@ -1859,12 +1998,22 @@ def main() -> int:
             _session_text = (f"{_session_text} {text}".strip()
                              if _session_text else text)
             _write_last_text(_session_text)
-            _refocus(_target_hwnd)
-            if not _has_insert_target(_target_hwnd):
-                _unsent_flag = True
-                print(">> некуда вставлять (нет текстового курсора) — "
-                      f"текст сохранён в {LAST_TEXT_PATH}", flush=True)
-                continue
+            target = _target_hwnd
+            if not _has_insert_target(target):
+                # Пока шла запись, пользователь мог перевести курсор в поле
+                # ввода — тогда вставляем в текущее активное окно.
+                current = _foreground_hwnd()
+                if _has_insert_target(current):
+                    target = current
+                else:
+                    _unsent_flag = True
+                    _unsent_text = (f"{_unsent_text} {text}".strip()
+                                    if _unsent_text else text)
+                    print(">> некуда вставлять (нет текстового курсора) — "
+                          f"текст сохранён в {LAST_TEXT_PATH}; "
+                          "поставьте курсор в поле ввода", flush=True)
+                    continue
+            _refocus(target)
             try:
                 paste_text(text)
             except Exception:
@@ -1932,18 +2081,93 @@ def main() -> int:
     if args.voice:
         threading.Thread(target=speaker, daemon=True).start()
 
-    def start():
-        global _session, _target_hwnd, _unsent_flag, _session_text
-        if _recording.is_set():
-            return
-        _target_hwnd = _foreground_hwnd()
+    def _begin_recording(target):
+        global _session, _target_hwnd, _unsent_flag, _session_text, _warn_token, _unsent_text
+        _warn_token += 1
+        _target_hwnd = target
         _unsent_flag = False
+        _unsent_text = ""
         _session_text = ""
         _session += 1
         _recording.set()
         _show_indicator(_session)
         threading.Thread(target=_watch_indicator, args=(_session, stop), daemon=True).start()
         threading.Thread(target=_worker, args=(_session,), daemon=True).start()
+
+    def _wait_for_target(token):
+        """Ждём, пока пользователь поставит курсор в поле ввода, и начинаем запись."""
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if _recording.is_set() or _warn_token != token:
+                return
+            with _indicator_lock:
+                stop_file = _indicator_stop_file
+            if stop_file and os.path.exists(stop_file):
+                try:
+                    os.remove(stop_file)
+                except OSError:
+                    pass
+                _write_indicator_state("hidden")
+                return
+            target = _foreground_hwnd()
+            if _has_insert_target(target):
+                _begin_recording(target)
+                return
+            time.sleep(0.12)
+        if _warn_token == token and not _recording.is_set():
+            _write_indicator_state("hidden")
+
+    def _retry_unsent(sid):
+        """Текст не вставился: ждём поле ввода и вставляем сами."""
+        global _unsent_flag, _unsent_text
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if _session != sid or _recording.is_set() or not _unsent_flag:
+                return
+            with _indicator_lock:
+                stop_file = _indicator_stop_file
+            if stop_file and os.path.exists(stop_file):
+                try:
+                    os.remove(stop_file)
+                except OSError:
+                    pass
+                _hide_indicator()
+                return
+            target = _foreground_hwnd()
+            if _has_insert_target(target):
+                text = _unsent_text
+                if not text:
+                    return
+                _refocus(target)
+                try:
+                    paste_text(text)
+                    _unsent_flag = False
+                    _unsent_text = ""
+                    time.sleep(0.3)
+                    _hide_indicator()
+                    print(">> текст вставлен после установки курсора", flush=True)
+                except Exception:
+                    print(">> повторная вставка не удалась:", flush=True)
+                    traceback.print_exc()
+                return
+            time.sleep(0.15)
+
+    def start():
+        global _warn_token
+        if _recording.is_set():
+            return
+        target = _foreground_hwnd()
+        if not _has_insert_target(target):
+            # Не начинаем запись в никуда: сразу подсказываем поставить
+            # курсор в поле ввода; как только он там окажется — запись
+            # начнётся сама, без повторного нажатия Ctrl.
+            token = _warn_no_target()
+            print(">> курсор не в поле ввода — поставьте курсор, запись начнётся сама",
+                  flush=True)
+            beep(540, 90)
+            threading.Thread(target=_wait_for_target, args=(token,), daemon=True).start()
+            return
+        _begin_recording(target)
 
     def _watch_indicator(sid, stop_fn):
         """Если плашку закрыли крестиком — останавливаем и запись."""
