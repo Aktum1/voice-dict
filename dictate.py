@@ -1180,7 +1180,7 @@ def _gigaam_one(model, audio: np.ndarray) -> str:
     except Exception as e:
         # запасной путь — как раньше, через файл
         print(f"[dbg] быстрый путь не сработал ({e}), пишу wav", flush=True)
-        import tempfile, os
+        import tempfile
         fd, path = tempfile.mkstemp(suffix=".wav")
         os.close(fd)
         try:
@@ -1472,7 +1472,7 @@ def main() -> int:
         import soundfile as sf
         audio, sr = sf.read(args.file, dtype="int16")
         if sr != SAMPLE_RATE:
-            import subprocess, tempfile, os
+            import subprocess, tempfile
             fd, out = tempfile.mkstemp(suffix=".wav"); os.close(fd)
             subprocess.run(["ffmpeg", "-y", "-i", args.file, "-ar", str(SAMPLE_RATE),
                             "-ac", "1", out], capture_output=True)
