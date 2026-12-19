@@ -312,25 +312,10 @@ check("решение: конец записи -> add",
       dictate._dot_decision(final, now) == "add")
 check("решение: meta=None -> skip", dictate._dot_decision(None, now) == "skip")
 
-# ---------- 11. Enter: второй стоп ----------
-print("11) Enter как второй стоп")
+# ---------- 11. Enter: больше не стоп ----------
+print("11) Enter не останавливает запись")
 
-kb = dictate.keyboard
-dictate._recording.clear()
-check("без записи Enter не стопает",
-      dictate._enter_stops(kb.Key.enter) is False)
-check("другая клавиша не стопает",
-      dictate._enter_stops(kb.Key.space) is False)
-check("буква не стопает", dictate._enter_stops("a") is False)
-
-dictate._recording.set()
-check("во время записи Enter стопает",
-      dictate._enter_stops(kb.Key.enter) is True)
-check("правый Ctrl сюда не идёт",
-      dictate._enter_stops(kb.Key.ctrl_r) is False)
-dictate._recording.clear()
-check("после сброса снова не стопает",
-      dictate._enter_stops(kb.Key.enter) is False)
+check("Enter больше не управляет записью", not hasattr(dictate, "_enter_stops"))
 
 # ---------- 12. точка на паузе внутри фразы -> запятая ----------
 # Сценарий бага: «Потратил [пауза] Наверное, часов пять...». Модель ставит

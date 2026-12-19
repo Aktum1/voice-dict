@@ -31,10 +31,8 @@
 (значение --silence-timeout), плюс жёсткий предел длины сессии 300 с.
 Вставка: посимвольно через Windows SendInput (UNICODE), без Ctrl+V.
 
-Enter — второй стоп: во время записи нажатие Enter гасит запись со всеми
-вытекающими (сигнал, дописывание хвоста) — как второй правый Ctrl. Сама
-клавиша при этом проходит в приложение как обычно: диктант её не
-перехватывает.
+Enter запись не останавливает — клавиша работает в приложении как обычно.
+Остановить запись можно только правым Ctrl, автостопом или крестиком на плашке.
 
 Использование:
   python dictate.py                      # демон с GigaAM, текст после остановки
@@ -1192,9 +1190,8 @@ def _maybe_drop_space(key, combo_key) -> None:
     if _echo_take(key):
         return                       # это наш символ, а не рука человека
     if key == keyboard.Key.enter:
-        # Enter — второй стоп записи. После окончания фразы он не должен
-        # отменять пробел перед следующим текстом: иначе куски склеивались
-        # («Привет.Как дела»), особенно когда запись прервали Enter'ом.
+        # Enter — обычная клавиша в приложении: не отменяет пробел перед
+        # следующим текстом, чтобы куски не склеивались.
         return
     if _pasting:
         return
@@ -1233,15 +1230,6 @@ def parse_combo(hotkey: str) -> dict:
             raise ValueError(f"неизвестная клавиша: {main}")
     return {"mods": mods, "key": key}
 
-def _enter_stops(key) -> bool:
-    """Правда ли, что это нажатие Enter во время записи — сигнал остановки.
-
-    Enter работает как второй стоп (второй правый Ctrl): гасит запись со
-    всеми вытекающими — сигнал и дописывание хвоста идут как обычно.
-    Клавиша не перехватывается: пойманное нажатие приложение получает само.
-    """
-    return key == keyboard.Key.enter and _recording.is_set()
-
 def run_hotkey_loop(hotkey: str, on_start, on_stop, mode: str = "toggle"):
     combo = parse_combo(hotkey)
     mods = {"ctrl": False, "alt": False, "shift": False}
@@ -1258,13 +1246,9 @@ def run_hotkey_loop(hotkey: str, on_start, on_stop, mode: str = "toggle"):
         try:
             _maybe_drop_space(key, combo["key"])
 
-            # Enter во время записи — второй стоп (сама клавиша при этом
-            # уходит в окно как обычно). Если Enter же и есть хоткей —
-            # остановит его toggle-логика ниже, здесь не мешаем.
-            if key != combo["key"] and _enter_stops(key):
-                on_stop()
-                print(">> Enter: запись остановлена", flush=True)
-
+            # Enter больше не останавливает запись: он уходит в приложение
+            # как обычная клавиша. Стоп — только правый Ctrl, автостоп или
+            # крестик на плашке.
             for m, ks in mod_keys.items():
                 if key in ks: mods[m] = True
             if key == combo["key"] and not main_down and mods_ok():

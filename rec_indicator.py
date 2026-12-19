@@ -18,12 +18,12 @@ import tkinter as tk
 MAX_SECONDS = 600
 
 W, H = 214, 40
-BG = "#16161a"
-BORDER = "#30303a"
-LABEL = "#8a8a97"
-HOVER = "#d6d6e2"
-WAVE_LEFT = (124, 176, 255)
-WAVE_RIGHT = (186, 145, 255)
+BG = "#1e63e9"
+BORDER = "#6ea8ff"
+LABEL = "#e6efff"
+HOVER = "#ffffff"
+WAVE_LEFT = (176, 220, 255)
+WAVE_RIGHT = (255, 255, 255)
 TRANS = "#010203"
 
 POINTS = 40             # точек в линии волны
