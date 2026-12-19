@@ -231,7 +231,7 @@ def main():
     # Пиктограмма «вставить последний распознанный текст»: ровная стрелка вниз
     # тем же шрифтом и размером, что и крестик справа (видна всегда)
     paste_items = [
-        canvas.create_text(21, H / 2 - 1, text="↓", anchor="center",
+        canvas.create_text(17, H / 2 - 1, text="↓", anchor="center",
                            fill=LABEL, font=("Segoe UI", 12, "bold"),
                            tags=("paste",)),
     ]
