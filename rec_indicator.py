@@ -213,7 +213,7 @@ def main():
                                        capstyle="round"))
     dots = []
     for i, color in enumerate(DOT_COLORS):
-        cx = 34 + i * 18
+        cx = W // 2 + (i - 1) * 18
         dots.append(canvas.create_oval(cx - 3, WAVE_MID - 3, cx + 3, WAVE_MID + 3,
                                        fill=color, outline="",
                                        state="hidden"))
@@ -288,10 +288,12 @@ def main():
         state["visible"] = True
 
     phase = 0.0
+    dot_phase = 0.0
 
     def frame():
-        nonlocal phase
+        nonlocal phase, dot_phase
         phase += 0.045          # медленная, спокойная волна
+        dot_phase += 0.15       # точки «распознавания» пляшут живее
         state["frame"] += 1
 
         if state["frame"] % 3 == 0:
@@ -322,9 +324,9 @@ def main():
         if state["visible"]:
             if state["mode"] == "process":
                 for i, dot in enumerate(dots):
-                    cx = 34 + i * 18
-                    dy = 3.2 * math.sin(phase * 2.6 + i * 1.25)
-                    r = 2.6 + 1.0 * math.sin(phase * 3.0 + i * 1.25)
+                    cx = W // 2 + (i - 1) * 18
+                    dy = 4.6 * math.sin(dot_phase * 2.6 + i * 1.15)
+                    r = 2.3 + 1.4 * math.sin(dot_phase * 3.1 + i * 1.15)
                     canvas.coords(dot, cx - r, WAVE_MID + dy - r,
                                   cx + r, WAVE_MID + dy + r)
             else:

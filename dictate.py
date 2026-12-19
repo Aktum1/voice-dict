@@ -1626,9 +1626,12 @@ def main() -> int:
                 _flush_dot()
                 continue
             if isinstance(text, tuple) and len(text) == 2 and text[0] == "__done__":
-                # Распознавание и вставка всех кусков закончены — только
-                # теперь убираем плашку.
+                # Распознавание и вставка всех кусков закончены. Небольшая
+                # пауза: SendInput только поставил символы в очередь ввода, и
+                # приложение ещё дорисовывает текст — плашка должна исчезнуть
+                # вместе с появлением текста, а не до него.
                 _flush_dot()
+                time.sleep(0.3)
                 with _indicator_lock:
                     current = _indicator_session
                 if current == text[1]:
