@@ -1,9 +1,14 @@
 # -*- coding: utf-8 -*-
 """Компактный индикатор записи.
 
-Узкая плашка по центру внизу: медленная плавная звуковая волна, таймер и
-маленький крестик, чтобы закрыть плашку (и заодно остановить запись).
-Запускается из dictate.py на старте записи и закрывается на стопе.
+Узкая синяя плашка по центру внизу того монитора, где сейчас курсор.
+Пока идёт запись — разноцветная бегущая волна и таймер; после остановки
+волна сменяется на пульсирующие точки и надпись «распознаю», пока текст
+не будет распознан и вставлен. Справа маленький крестик: закрыть плашку и
+остановить запись.
+
+С состоянием плашки dictate.py общается через файл (--state-file):
+«record» — идёт запись, «process» — идёт распознавание и вставка.
 
 Окно не забирает фокус и не висит в Alt+Tab, но клики по крестику доходят.
 Если процесс индикатора почему-то не закрыли, он сам выйдет через
@@ -22,9 +27,17 @@ BG = "#1e63e9"
 BORDER = "#6ea8ff"
 LABEL = "#e6efff"
 HOVER = "#ffffff"
-WAVE_LEFT = (176, 220, 255)
-WAVE_RIGHT = (255, 255, 255)
 TRANS = "#010203"
+
+PALETTE = [
+    (255, 230, 109),   # жёлтый
+    (255, 162, 107),   # оранжевый
+    (255, 107, 203),   # розовый
+    (179, 136, 255),   # сиреневый
+    (124, 224, 255),   # голубой
+    (124, 255, 203),   # мятный
+]
+DOT_COLORS = ("#ffe66d", "#ff9ff3", "#7cffcb")
 
 POINTS = 40             # точек в линии волны
 WAVE_X0, WAVE_X1 = 14, 128
@@ -34,6 +47,16 @@ WAVE_AMP = 9
 
 def _mix(c1, c2, t):
     return "#%02x%02x%02x" % tuple(int(a + (b - a) * t) for a, b in zip(c1, c2))
+
+
+def _palette_color(t):
+    """Цвет из круговой палитры по параметру t (0..1)."""
+    t = t % 1.0
+    n = len(PALETTE)
+    pos = t * n
+    i = int(pos) % n
+    frac = pos - int(pos)
+    return _mix(PALETTE[i], PALETTE[(i + 1) % n], frac)
 
 
 def _rounded(canvas, x1, y1, x2, y2, r, **kw):
@@ -86,12 +109,7 @@ class _MONITORINFO(ctypes.Structure):
 
 
 def _cursor_monitor_work_area():
-    """Рабочая область монитора, на котором сейчас курсор.
-
-    На нескольких экранах плашку нужно показывать там, где человек работает,
-    а не на основном мониторе. Координаты — физические пиксели (до этого
-    включаем DPI-awareness, иначе на масштабировании 125% окно уедет).
-    """
+    """Рабочая область монитора, на котором сейчас курсор."""
     try:
         user32 = ctypes.windll.user32
         user32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
@@ -124,16 +142,28 @@ def _enable_dpi_awareness():
             pass
 
 
-def _stop_file_from_args():
+def _arg_value(name):
     args = sys.argv[1:]
     for i, a in enumerate(args):
-        if a == "--stop-file" and i + 1 < len(args):
+        if a == name and i + 1 < len(args):
             return args[i + 1]
     return None
 
 
+def _read_state(path):
+    if not path:
+        return "record"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            value = f.read(32).strip()
+        return "process" if value == "process" else "record"
+    except Exception:
+        return "record"
+
+
 def main():
-    stop_file = _stop_file_from_args()
+    stop_file = _arg_value("--stop-file")
+    state_file = _arg_value("--state-file")
     _enable_dpi_awareness()
     root = tk.Tk()
     root.withdraw()
@@ -162,12 +192,19 @@ def main():
     _rounded(canvas, 1, 1, W - 1, H - 1, H / 2 - 1,
              fill=BG, outline=BORDER, width=1)
 
-    # волна: короткие отрезки с плавным переливом цвета
+    # Волна: короткие разноцветные отрезки; цвет бежит по волне вместе с фазой.
     segs = []
-    for i in range(POINTS - 1):
-        color = _mix(WAVE_LEFT, WAVE_RIGHT, i / (POINTS - 2))
-        segs.append(canvas.create_line(0, 0, 0, 0, fill=color, width=2,
+    for _ in range(POINTS - 1):
+        segs.append(canvas.create_line(0, 0, 0, 0, fill="#ffffff", width=2,
                                        capstyle="round"))
+
+    # Точки «распознаю»: видны вместо волны после остановки записи.
+    dots = []
+    for i, color in enumerate(DOT_COLORS):
+        cx = 34 + i * 18
+        dots.append(canvas.create_oval(cx - 3, WAVE_MID - 3, cx + 3, WAVE_MID + 3,
+                                       fill=color, outline="",
+                                       state="hidden"))
 
     timer = canvas.create_text(W - 44, H / 2, text="0:00", anchor="e",
                                fill=LABEL, font=("Segoe UI", 8))
@@ -198,27 +235,61 @@ def main():
                     lambda _e: canvas.itemconfigure(close_btn, fill=LABEL))
 
     phase = 0.0
+    state = {"mode": "record", "check": 0}
     started = time.monotonic()
+
+    def apply_mode(new_mode):
+        if new_mode == state["mode"]:
+            return
+        state["mode"] = new_mode
+        if new_mode == "process":
+            for seg in segs:
+                canvas.itemconfigure(seg, state="hidden")
+            for dot in dots:
+                canvas.itemconfigure(dot, state="normal")
+            canvas.itemconfigure(timer, text="распознаю")
+        else:
+            for seg in segs:
+                canvas.itemconfigure(seg, state="normal")
+            for dot in dots:
+                canvas.itemconfigure(dot, state="hidden")
+            canvas.itemconfigure(timer, text="0:00")
 
     def frame():
         nonlocal phase
-        phase += 0.028          # очень медленное «дыхание» волны
-        ys = []
-        for i in range(POINTS):
-            t = i / (POINTS - 1)
-            env = math.sin(math.pi * t) ** 0.7
-            ys.append(WAVE_MID + WAVE_AMP * env * math.sin(
-                6.28318 * (t * 1.6) - phase * 1.9
-            ))
-        for i, seg in enumerate(segs):
-            x0 = WAVE_X0 + (WAVE_X1 - WAVE_X0) * i / (POINTS - 1)
-            x1 = WAVE_X0 + (WAVE_X1 - WAVE_X0) * (i + 1) / (POINTS - 1)
-            canvas.coords(seg, x0, ys[i], x1, ys[i + 1])
-        root.after(40, frame)
+        phase += 0.095          # заметное, но плавное движение
+        if state["check"] <= 0:
+            apply_mode(_read_state(state_file))
+            state["check"] = 3
+        state["check"] -= 1
+
+        if state["mode"] == "process":
+            for i, dot in enumerate(dots):
+                cx = 34 + i * 18
+                dy = 3.2 * math.sin(phase * 2.1 + i * 1.25)
+                r = 2.6 + 1.0 * math.sin(phase * 2.6 + i * 1.25)
+                canvas.coords(dot, cx - r, WAVE_MID + dy - r,
+                              cx + r, WAVE_MID + dy + r)
+        else:
+            ys = []
+            for i in range(POINTS):
+                t = i / (POINTS - 1)
+                env = math.sin(math.pi * t) ** 0.7
+                ys.append(WAVE_MID + WAVE_AMP * env * math.sin(
+                    6.28318 * (t * 1.7) - phase * 2.1
+                ))
+            for i, seg in enumerate(segs):
+                x0 = WAVE_X0 + (WAVE_X1 - WAVE_X0) * i / (POINTS - 1)
+                x1 = WAVE_X0 + (WAVE_X1 - WAVE_X0) * (i + 1) / (POINTS - 1)
+                color = _palette_color(i / (POINTS - 2) + phase * 0.22)
+                canvas.coords(seg, x0, ys[i], x1, ys[i + 1])
+                canvas.itemconfigure(seg, fill=color)
+        root.after(33, frame)
 
     def tick():
-        sec = int(time.monotonic() - started)
-        canvas.itemconfigure(timer, text=f"{sec // 60}:{sec % 60:02d}")
+        if state["mode"] != "process":
+            sec = int(time.monotonic() - started)
+            canvas.itemconfigure(timer, text=f"{sec // 60}:{sec % 60:02d}")
         root.after(500, tick)
 
     frame()

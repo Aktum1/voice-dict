@@ -609,38 +609,69 @@ def _refocus(hwnd: int) -> None:
 # продолжает работать.
 _indicator_proc = None
 _indicator_stop_file = None
+_indicator_state_file = None
+_indicator_session = None
 _indicator_lock = threading.Lock()
 
-def _show_indicator() -> None:
-    global _indicator_proc, _indicator_stop_file
+def _write_indicator_state(value: str) -> None:
+    """Сказать плашке, что сейчас: идёт запись или распознавание."""
+    with _indicator_lock:
+        path = _indicator_state_file
+    if not path:
+        return
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(value)
+    except OSError:
+        pass
+
+def _show_indicator(sid: int = 0) -> None:
+    global _indicator_proc, _indicator_stop_file, _indicator_state_file, _indicator_session
     script = pathlib.Path(__file__).with_name("rec_indicator.py")
     if not script.exists():
         return
     with _indicator_lock:
+        _indicator_session = sid
         if _indicator_proc is not None and _indicator_proc.poll() is None:
+            state_file = _indicator_state_file
+            if state_file:
+                try:
+                    with open(state_file, "w", encoding="utf-8") as f:
+                        f.write("record")
+                except OSError:
+                    pass
             return
         try:
             stop_file = os.path.join(
                 tempfile.gettempdir(), f"vd_indicator_stop_{os.getpid()}.flag"
             )
-            try:
-                os.remove(stop_file)
-            except OSError:
-                pass
+            state_file = os.path.join(
+                tempfile.gettempdir(), f"vd_indicator_state_{os.getpid()}.txt"
+            )
+            for path in (stop_file, state_file):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            with open(state_file, "w", encoding="utf-8") as f:
+                f.write("record")
             _indicator_stop_file = stop_file
+            _indicator_state_file = state_file
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             _indicator_proc = subprocess.Popen(
-                [sys.executable, str(script), "--stop-file", stop_file],
+                [sys.executable, str(script), "--stop-file", stop_file,
+                 "--state-file", state_file],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=flags,
             )
             print(">> индикатор записи: показан", flush=True)
         except Exception as e:
             _indicator_proc = None
+            _indicator_state_file = None
             print(">> индикатор записи не запустился:", e, flush=True)
 
 def _hide_indicator() -> None:
-    global _indicator_proc, _indicator_stop_file
+    global _indicator_proc, _indicator_stop_file, _indicator_state_file, _indicator_session
     with _indicator_lock:
         if _indicator_proc is None:
             return
@@ -649,12 +680,15 @@ def _hide_indicator() -> None:
         except Exception:
             pass
         _indicator_proc = None
-        if _indicator_stop_file:
-            try:
-                os.remove(_indicator_stop_file)
-            except OSError:
-                pass
-            _indicator_stop_file = None
+        _indicator_session = None
+        for path in (_indicator_stop_file, _indicator_state_file):
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        _indicator_stop_file = None
+        _indicator_state_file = None
 
 # ---------- Запись ----------
 def _trim_audio(audio: np.ndarray) -> np.ndarray | None:
@@ -1568,6 +1602,15 @@ def main() -> int:
             if text is None:
                 _flush_dot()
                 continue
+            if isinstance(text, tuple) and len(text) == 2 and text[0] == "__done__":
+                # Распознавание и вставка всех кусков закончены — только
+                # теперь убираем плашку.
+                _flush_dot()
+                with _indicator_lock:
+                    current = _indicator_session
+                if current == text[1]:
+                    _hide_indicator()
+                continue
             # метка идёт в очередь раньше текста — пара не разъезжается
             meta = _META_QUEUE.get() if not _META_QUEUE.empty() else None
             # знак прошлой фразы решаем по НАЧАЛУ этой: продолжение ->
@@ -1596,6 +1639,10 @@ def main() -> int:
             if item is None:
                 continue
             seg, meta = item
+            if seg is None and isinstance(meta, dict) and meta.get("done") is not None:
+                # Конец сессии: после всех кусков дойдёт до вставки и скроет плашку.
+                _PASTE_QUEUE.put(("__done__", meta["done"]))
+                continue
             n += 1
             try:
                 t0 = time.monotonic()
@@ -1642,7 +1689,7 @@ def main() -> int:
         _target_hwnd = _foreground_hwnd()
         _session += 1
         _recording.set()
-        _show_indicator()
+        _show_indicator(_session)
         threading.Thread(target=_watch_indicator, args=(_session, stop), daemon=True).start()
         threading.Thread(target=_worker, args=(_session,), daemon=True).start()
 
@@ -1667,7 +1714,9 @@ def main() -> int:
 
     def stop():
         _recording.clear()
-        _hide_indicator()
+        # Плашка остаётся: меняем волну на «распознаю» и убираем её только
+        # после того, как текст распознан и вставлен.
+        _write_indicator_state("process")
         if not _QUEUE.empty() or not _PASTE_QUEUE.empty():
             print(">> запись окончена, дописываю остаток...", flush=True)
 
@@ -1682,18 +1731,17 @@ def main() -> int:
         try:
             audio = record(sid, on_segment=on_segment if live else None)
         finally:
-            # запись могла закончиться сама (тишина, лимит) — плашку убираем
-            # в любом случае, даже если распознавание ещё дописывает хвост.
-            # Но только если это всё ещё наша сессия: пока старая запись
-            # дописывала хвост, могла стартовать новая со своим индикатором.
+            # запись кончилась (стоп, тишина или лимит) — плашка переходит
+            # в режим «распознаю» и останется до конца вставки текста.
             if _session == sid:
-                _hide_indicator()
+                _write_indicator_state("process")
         if audio is not None:
             _QUEUE.put((audio, None))   # без стриминга: кусок один, целиком
         elif live and sent[0] == 0:
             print(">> речь не распознана", flush=True)
         elif not live:
             print(">> тишина/коротко", flush=True)
+        _QUEUE.put((None, {"done": sid}))
 
     # Петля вместо одного вызова: если слушатель хоткея умрёт (или зависнет
     # без исключения), демон не должен закрываться вместе с консолью —
