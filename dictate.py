@@ -2137,12 +2137,14 @@ def main() -> int:
         return True
 
     def _watch_unsent(sid):
-        """Текст не вставлен: ждём значка «вставить» на плашке или крестика."""
+        """Текст не вставлен: ждём крестика (закрыть плашку, текст в файле).
+
+        Значок «вставить» и повторный правый Ctrl обрабатываются отдельно.
+        """
         global _unsent_flag
         while _session == sid and _unsent_flag and not _recording.is_set():
             with _indicator_lock:
                 stop_file = _indicator_stop_file
-                paste_file = _indicator_paste_file
             if stop_file and os.path.exists(stop_file):
                 try:
                     os.remove(stop_file)
@@ -2151,15 +2153,51 @@ def main() -> int:
                 _unsent_flag = False
                 _hide_indicator()
                 return
+            time.sleep(0.12)
+
+    def _paste_last_text():
+        """Вставить последний распознанный текст (значок слева на плашке)."""
+        global _unsent_flag, _unsent_text
+        if _unsent_flag and _unsent_text:
+            if not _insert_unsent():
+                print(">> поставьте курсор в поле ввода — текст сохранён в "
+                      f"{LAST_TEXT_PATH}", flush=True)
+                beep(540, 90)
+            return
+        try:
+            with open(LAST_TEXT_PATH, "r", encoding="utf-8") as f:
+                text = f.read().strip()
+        except OSError:
+            text = ""
+        if not text:
+            print(">> последнего распознанного текста ещё нет", flush=True)
+            beep(540, 90)
+            return
+        target = _foreground_hwnd()
+        if not _has_insert_target(target):
+            print(">> поставьте курсор в поле ввода — затем нажмите значок "
+                  "или правый Ctrl", flush=True)
+            beep(540, 90)
+            return
+        _refocus(target)
+        try:
+            paste_text(text)
+            time.sleep(0.3)
+            print(">> вставлен последний распознанный текст", flush=True)
+        except Exception:
+            print(">> не удалось вставить последний текст:", flush=True)
+            traceback.print_exc()
+
+    def _watch_paste_button():
+        while True:
+            with _indicator_lock:
+                paste_file = _indicator_paste_file
             if paste_file and os.path.exists(paste_file):
                 try:
                     os.remove(paste_file)
                 except OSError:
                     pass
-                if not _insert_unsent():
-                    print(">> некуда вставить: поставьте курсор в поле ввода",
-                          flush=True)
-                    _write_indicator_state("unsent")
+                _paste_last_text()
             time.sleep(0.12)
 
     def start():
@@ -2224,6 +2262,9 @@ def main() -> int:
         elif not live:
             print(">> тишина/коротко", flush=True)
         _QUEUE.put((None, {"done": sid}))
+
+    # Кнопка «вставить последний текст» работает всегда, пока жив диктант.
+    threading.Thread(target=_watch_paste_button, daemon=True).start()
 
     # Петля вместо одного вызова: если слушатель хоткея умрёт (или зависнет
     # без исключения), демон не должен закрываться вместе с консолью —

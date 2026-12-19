@@ -37,7 +37,7 @@ PALETTE = [
 DOT_COLORS = ("#ffe66d", "#ff9ff3", "#7cffcb")
 
 POINTS = 40             # точек в линии волны
-WAVE_X0, WAVE_X1 = 14, 128
+WAVE_X0, WAVE_X1 = 34, 132
 WAVE_MID = H / 2
 WAVE_AMP = 9
 WAVE_CENTER_X = (WAVE_X0 + WAVE_X1) // 2   # центр бывшей области волны
@@ -228,15 +228,15 @@ def main():
                                   anchor="center", fill="#ffffff",
                                   font=("Segoe UI", 8, "bold"),
                                   state="hidden")
-    # Пиктограмма «вставить последний распознанный текст» (слева, режим unsent)
+    # Пиктограмма «вставить последний распознанный текст» (слева, видна всегда)
     paste_items = [
         canvas.create_line(21, 10, 21, 23, fill=LABEL, width=2,
-                           capstyle="round", tags=("paste",), state="hidden"),
+                           capstyle="round", tags=("paste",)),
         canvas.create_line(15, 19, 21, 25, 27, 19, fill=LABEL, width=2,
                            capstyle="round", joinstyle="round",
-                           tags=("paste",), state="hidden"),
+                           tags=("paste",)),
         canvas.create_line(14, 30, 28, 30, fill=LABEL, width=2,
-                           capstyle="round", tags=("paste",), state="hidden"),
+                           capstyle="round", tags=("paste",)),
     ]
     close_btn = canvas.create_text(
         W - 16, H / 2 - 1, text="×", anchor="center",
@@ -296,12 +296,12 @@ def main():
                 canvas.itemconfigure(dot, state="normal")
             canvas.itemconfigure(warn_msg, state="hidden")
             for item in paste_items:
-                canvas.itemconfigure(item, state="hidden")
+                canvas.itemconfigure(item, state="normal")
             sec = int(time.monotonic() - state["started"])
             canvas.itemconfigure(timer, state="normal",
                                  text=f"{sec // 60}:{sec % 60:02d}")
         elif new_mode == "unsent":
-            # текст не вставлен: точки и слева значок «вставить текст»
+            # текст не вставлен: точки, слева значок «вставить текст»
             canvas.itemconfigure(pill, fill=BG, outline=BORDER)
             for seg in segs:
                 canvas.itemconfigure(seg, state="hidden")
@@ -318,7 +318,7 @@ def main():
             for dot in dots:
                 canvas.itemconfigure(dot, state="hidden")
             for item in paste_items:
-                canvas.itemconfigure(item, state="hidden")
+                canvas.itemconfigure(item, state="normal")
             canvas.itemconfigure(timer, state="hidden")
             canvas.itemconfigure(warn_msg, state="normal")
         else:
@@ -328,7 +328,7 @@ def main():
             for dot in dots:
                 canvas.itemconfigure(dot, state="hidden")
             for item in paste_items:
-                canvas.itemconfigure(item, state="hidden")
+                canvas.itemconfigure(item, state="normal")
             canvas.itemconfigure(warn_msg, state="hidden")
             canvas.itemconfigure(timer, state="normal", text="0:00")
 
