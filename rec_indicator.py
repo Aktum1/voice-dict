@@ -177,7 +177,7 @@ def _read_state(path):
     try:
         with open(path, "r", encoding="utf-8") as f:
             value = f.read(32).strip()
-        if value in ("hidden", "record", "process"):
+        if value in ("hidden", "record", "process", "unsent"):
             return value
     except Exception:
         pass
@@ -317,6 +317,11 @@ def main():
                         elif state["mode"] != "record":
                             apply_mode("record")
                 elif incoming == "process":
+                    if state["visible"]:
+                        apply_mode("process")
+                elif incoming == "unsent":
+                    # некуда вставлять: точки крутятся, пока пользователь не
+                    # закроет плашку крестиком или не начнёт новую запись
                     if state["visible"]:
                         apply_mode("process")
                 elif incoming == "hidden":

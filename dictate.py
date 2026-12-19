@@ -597,6 +597,63 @@ def _foreground_hwnd() -> int:
     except Exception:
         return 0
 
+def _window_class(hwnd) -> str:
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        ctypes.windll.user32.GetClassNameW(hwnd, buf, 256)
+        return buf.value
+    except Exception:
+        return ""
+
+_NON_INPUT_CLASSES = {
+    "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+    "Windows.UI.Core.CoreWindow", "ApplicationManager_DesktopShellWindow",
+    "SysListView32",
+}
+
+class _GUI_THREAD_INFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+def _has_insert_target(hwnd: int) -> bool:
+    """Есть ли в целевом окне куда вставлять текст (фокус на элементе ввода).
+
+    Надёжно отличить «поле ввода» от обычной кнопки Windows не умеет, но
+    очевидные случаи ловим: рабочий стол, панель задач, пустой фокус.
+    В сомнительных случаях пробуем вставить как раньше — а текст всё равно
+    сохраняется в last_dictation.txt, так что не потеряется.
+    """
+    try:
+        user32 = ctypes.windll.user32
+        if not hwnd or not user32.IsWindow(hwnd):
+            return False
+        if _window_class(hwnd) in _NON_INPUT_CLASSES:
+            return False
+        pid = wintypes.DWORD(0)
+        tid = user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not tid:
+            return False
+        info = _GUI_THREAD_INFO()
+        info.cbSize = ctypes.sizeof(_GUI_THREAD_INFO)
+        if not user32.GetGUIThreadInfo(tid, ctypes.byref(info)):
+            return True
+        if not info.hwndFocus:
+            return False
+        if _window_class(info.hwndFocus) in _NON_INPUT_CLASSES:
+            return False
+        return True
+    except Exception:
+        return True
+
 def _refocus(hwnd: int) -> None:
     if not hwnd:
         return
@@ -608,6 +665,19 @@ def _refocus(hwnd: int) -> None:
             time.sleep(0.05)
     except Exception:
         pass
+
+_unsent_flag = False      # в этом сеансе текст некуда было вставить
+_session_text = ""        # весь распознанный текст текущего сеанса (для копии)
+LAST_TEXT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "last_dictation.txt")
+
+def _write_last_text(text: str) -> None:
+    """Копия последней расшифровки на диске — на случай, если вставка не удалась."""
+    try:
+        with open(LAST_TEXT_PATH, "w", encoding="utf-8") as f:
+            f.write(text)
+    except OSError as e:
+        print(f">> не удалось сохранить last_dictation.txt: {e}", flush=True)
 
 # ---------- Индикатор записи ----------
 # Плашка (rec_indicator.py) — один постоянный процесс на всё время работы
@@ -1750,7 +1820,7 @@ def main() -> int:
         следом, когда пауза дозреет (таймер 0.25 с) либо когда придёт
         следующий кусок. Поэтому текст появляется раньше, а точка догоняет.
         """
-        global _PENDING_DOT
+        global _PENDING_DOT, _unsent_flag, _session_text
         while True:
             try:
                 text = _PASTE_QUEUE.get(timeout=0.25)
@@ -1761,14 +1831,21 @@ def main() -> int:
                 _flush_dot()
                 continue
             if isinstance(text, tuple) and len(text) == 2 and text[0] == "__done__":
-                # Распознавание и вставка всех кусков закончены. Небольшая
-                # пауза: SendInput только поставил символы в очередь ввода, и
-                # приложение ещё дорисовывает текст — плашка должна исчезнуть
-                # вместе с появлением текста, а не до него.
+                # Распознавание и вставка всех кусков закончены.
                 _flush_dot()
-                time.sleep(0.3)
                 with _indicator_lock:
                     current = _indicator_session
+                if _unsent_flag:
+                    # Вставлять было некуда: оставляем плашку с крутящимися
+                    # точками, пока пользователь не закроет её или не начнёт
+                    # новую запись. Текст уже сохранён в last_dictation.txt.
+                    if current == text[1]:
+                        _write_indicator_state("unsent")
+                    continue
+                # Небольшая пауза: SendInput только поставил символы в очередь
+                # ввода, приложение ещё дорисовывает текст — плашка должна
+                # исчезнуть вместе с появлением текста, а не до него.
+                time.sleep(0.3)
                 if current == text[1]:
                     _hide_indicator()
                 continue
@@ -1777,11 +1854,23 @@ def main() -> int:
             # знак прошлой фразы решаем по НАЧАЛУ этой: продолжение ->
             # запятая, иначе точка модели восстанавливается
             _flush_dot(text)
+            # Копия расшифровки на диске: даже если курсора нет и вставка
+            # провалилась, текст не потеряется.
+            _session_text = (f"{_session_text} {text}".strip()
+                             if _session_text else text)
+            _write_last_text(_session_text)
+            _refocus(_target_hwnd)
+            if not _has_insert_target(_target_hwnd):
+                _unsent_flag = True
+                print(">> некуда вставлять (нет текстового курсора) — "
+                      f"текст сохранён в {LAST_TEXT_PATH}", flush=True)
+                continue
             try:
-                _refocus(_target_hwnd)
                 paste_text(text)
             except Exception:
-                print(">> ошибка вставки:", flush=True)
+                _unsent_flag = True
+                print(">> ошибка вставки — текст сохранён в "
+                      f"{LAST_TEXT_PATH}", flush=True)
                 traceback.print_exc()
                 continue
             if meta and meta.get("pending_dot"):
@@ -1844,10 +1933,12 @@ def main() -> int:
         threading.Thread(target=speaker, daemon=True).start()
 
     def start():
-        global _session, _target_hwnd
+        global _session, _target_hwnd, _unsent_flag, _session_text
         if _recording.is_set():
             return
         _target_hwnd = _foreground_hwnd()
+        _unsent_flag = False
+        _session_text = ""
         _session += 1
         _recording.set()
         _show_indicator(_session)

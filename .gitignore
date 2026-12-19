@@ -1,6 +1,7 @@
 # Личное: логи диктовки (там тексты вашей речи) и записи голоса — наружу не идут
 dictate.log*
 *.wav
+last_dictation.txt
 __pycache__/
 *.pyc
 build/
