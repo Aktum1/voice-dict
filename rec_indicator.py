@@ -38,6 +38,7 @@ POINTS = 40             # точек в линии волны
 WAVE_X0, WAVE_X1 = 14, 128
 WAVE_MID = H / 2
 WAVE_AMP = 9
+WAVE_CENTER_X = (WAVE_X0 + WAVE_X1) // 2   # центр бывшей области волны
 
 
 def _mix(c1, c2, t):
@@ -213,7 +214,7 @@ def main():
                                        capstyle="round"))
     dots = []
     for i, color in enumerate(DOT_COLORS):
-        cx = W // 2 + (i - 1) * 18
+        cx = WAVE_CENTER_X + (i - 1) * 18
         dots.append(canvas.create_oval(cx - 3, WAVE_MID - 3, cx + 3, WAVE_MID + 3,
                                        fill=color, outline="",
                                        state="hidden"))
@@ -256,11 +257,15 @@ def main():
             return
         state["mode"] = new_mode
         if new_mode == "process":
+            # волна уходит, вместо неё по центру бывшей волны пляшут точки;
+            # секунды замирают на моменте остановки записи
             for seg in segs:
                 canvas.itemconfigure(seg, state="hidden")
             for dot in dots:
                 canvas.itemconfigure(dot, state="normal")
-            canvas.itemconfigure(timer, state="hidden")
+            sec = int(time.monotonic() - state["started"])
+            canvas.itemconfigure(timer, state="normal",
+                                 text=f"{sec // 60}:{sec % 60:02d}")
         else:
             for seg in segs:
                 canvas.itemconfigure(seg, state="normal")
@@ -324,7 +329,7 @@ def main():
         if state["visible"]:
             if state["mode"] == "process":
                 for i, dot in enumerate(dots):
-                    cx = W // 2 + (i - 1) * 18
+                    cx = WAVE_CENTER_X + (i - 1) * 18
                     dy = 4.6 * math.sin(dot_phase * 2.6 + i * 1.15)
                     r = 2.3 + 1.4 * math.sin(dot_phase * 3.1 + i * 1.15)
                     canvas.coords(dot, cx - r, WAVE_MID + dy - r,
