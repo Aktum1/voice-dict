@@ -1272,7 +1272,7 @@ def save_wav(path: str, audio: np.ndarray) -> None:
 
 # ---------- Транскрипция ----------
 TARGET_PEAK = 10000        # к какому пику приводим звук перед распознаванием
-MAX_AUTO_GAIN = 24.0       # предел автоматического усиления
+MAX_AUTO_GAIN = 64.0       # предел автоматического усиления (шёпот слышнее)
 
 def _normalize_audio(audio: np.ndarray) -> np.ndarray:
     """Выравнивает громкость перед распознаванием.
@@ -1420,6 +1420,9 @@ def _vad_has_speech(audio: np.ndarray) -> bool | None:
         return None if vad is None else False
     try:
         import torch
+        # VAD, как и GigaAM, ждёт нормальный уровень звука: тихую запись
+        # выравниваем перед проверкой, иначе шёпот кажется ей тишиной.
+        audio = _normalize_audio(audio)
         wav = torch.from_numpy(
             np.ascontiguousarray(audio, dtype=np.float32) / 32768.0
         )
@@ -1429,7 +1432,7 @@ def _vad_has_speech(audio: np.ndarray) -> bool | None:
             return False
         step = max(0.01, float(getattr(vad, "step_sec", 0.04) or 0.04))
         need = max(1, int(round(0.12 / step)))
-        return int((probs >= 0.5).sum()) >= need
+        return int((probs >= 0.45).sum()) >= need
     except Exception as e:
         print(f">> VAD: ошибка проверки ({e}) — порог громкости", flush=True)
         return None
@@ -1483,8 +1486,8 @@ def _vad_split(audio: np.ndarray, max_sec: float = 20.0,
         duration = len(audio) / SAMPLE_RATE
         spans = speech_timestamps(
             probs, step, duration,
-            threshold=0.5, neg_threshold=0.35,
-            min_speech_duration=0.1, min_silence_duration=0.3,
+            threshold=0.4, neg_threshold=0.2,
+            min_speech_duration=0.05, min_silence_duration=0.25,
         )
         if not spans:
             return []
@@ -1512,10 +1515,14 @@ def transcribe_gigaam(model, audio: np.ndarray, lang: str | None) -> str:
     # Выравниваем громкость ДО разрезания на длинные куски: иначе шёпот
     # (тихий почти везде) считался тишиной, и разрез попадал посреди слова.
     audio = _normalize_audio(audio)
-    # VAD GigaAM сам обрезает края и режет длинное аудио по речи/паузам;
-    # если VAD недоступна — прежний амплитудный порог.
-    vad_chunks = _vad_split(audio)
-    chunks = vad_chunks if vad_chunks is not None else split_on_silence(audio)
+    if len(audio) <= int(20 * SAMPLE_RATE):
+        # Короткую запись не режем по VAD: она уже обрезана по краям, а VAD
+        # может отбросить тихие слова на краях фразы. Для длинных записей VAD
+        # режет по реальным паузам; при сбое/тишине — прежний амплитудный порог.
+        chunks = [audio]
+    else:
+        vad_chunks = _vad_split(audio)
+        chunks = vad_chunks if vad_chunks else split_on_silence(audio)
     return " ".join(
         t for t in (
             _gigaam_one(model, _normalize_audio(c))
